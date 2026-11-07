@@ -34,8 +34,8 @@ function ChartIcon({ name }: { name: keyof typeof iconPaths }) {
   return <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" className="size-4"><path d={iconPaths[name]} /></svg>;
 }
 const minChatWidth = 240, maxChatWidth = 560;
-export function AgentChartPage({ id, instruments, initialChat, choices }: { id: string; instruments: string[]; initialChat: AgentChat; choices: ModelChoice[] }) {
-  const { layouts, layout, pending, error, ready, choose, create, remove, change } = useChartLayouts(id, instruments);
+export function AgentChartPage({ id, instruments, requestedCoin, initialChat, choices }: { id: string; instruments: string[]; requestedCoin?: string; initialChat: AgentChat; choices: ModelChoice[] }) {
+  const { layouts, layout, pending, error, ready, choose, create, remove, change } = useChartLayouts(id, instruments, requestedCoin);
   const [tool, setTool] = useState<DrawingKind | "select">("select"), [selected, setSelected] = useState("");
   const [chatOpen, setChatOpen] = useState(true), [chatWidth, setChatWidth] = useState(360);
   const [editing, setEditing] = useState(false), [keepDrawing, setKeepDrawing] = useState(false), [toolsOpen, setToolsOpen] = useState(false);

@@ -60,9 +60,9 @@ describe("chart workspace", () => {
     container = document.createElement("div"); document.body.append(container); root = createRoot(container);
   });
   afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
-  async function render() {
+  async function render(requestedCoin?: string) {
     client.setQueryData(chartLayoutsQueryOptions("fixture").queryKey, initial);
-    await act(async () => root.render(<QueryClientProvider client={client}><AgentEventsProvider agentId="fixture"><AgentChartPage id="fixture" instruments={instruments} initialChat={chat} choices={[]} /></AgentEventsProvider></QueryClientProvider>));
+    await act(async () => root.render(<QueryClientProvider client={client}><AgentEventsProvider agentId="fixture"><AgentChartPage id="fixture" instruments={instruments} requestedCoin={requestedCoin} initialChat={chat} choices={[]} /></AgentEventsProvider></QueryClientProvider>));
     await act(async () => {});
     await act(async () => LayoutSource.instances.at(-1)!.emit(initial));
   }
@@ -79,6 +79,12 @@ describe("chart workspace", () => {
     }
     await act(async () => { const e = container.querySelector<HTMLSelectElement>(`[aria-label="${label}"]`)!; e.value = value; e.dispatchEvent(new Event("change", { bubbles: true })); });
   }
+  it("opens the requested instrument through the layout edit API", async () => {
+    await render("ETH");
+    expect(container.querySelector("button[aria-label=Instrument]")!.textContent).toContain("ETH");
+    expect((mocks.chartProps.layout as ChartLayout).document.coin).toBe("ETH");
+    expect(mocks.change).toHaveBeenCalledExactlyOnceWith({ data: expect.objectContaining({ layoutId: layout.id, revision: 0, action: "edit", edit: { label: "Change instrument", settings: { coin: "ETH" } } }) });
+  });
   it("renders a neutral server placeholder instead of an open chat before restoring preferences", () => {
     client.setQueryData(chartLayoutsQueryOptions("fixture").queryKey, initial);
     const html = renderToString(<QueryClientProvider client={client}><AgentEventsProvider agentId="fixture"><AgentChartPage id="fixture" instruments={instruments} initialChat={chat} choices={[]} /></AgentEventsProvider></QueryClientProvider>);

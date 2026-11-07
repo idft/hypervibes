@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, type ReactNode } from "react";
 import type { QueryClient } from "@tanstack/react-query";
 import { createTestQueryClient, withTestQueryClient } from "../test/query.js";
 import { createRoot, type Root } from "react-dom/client";
@@ -8,7 +8,10 @@ import type { AgentDashboard } from "../hyperliquid/agent-dashboard.js";
 const mocks = vi.hoisted(() => ({ sendAgentMessage: vi.fn(), runSubagent: vi.fn(), navigate: vi.fn(), saveSubagentSection: vi.fn(), invalidate: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../web/agents.js", () => ({ sendAgentMessage: mocks.sendAgentMessage, closeAgentPosition: vi.fn(), cancelAgentOrder: vi.fn() }));
 vi.mock("../web/subagents.js", () => ({ runSubagent: mocks.runSubagent, saveSubagentSection: mocks.saveSubagentSection }));
-vi.mock("@tanstack/react-router", () => ({ useRouter: () => ({ navigate: mocks.navigate, invalidate: mocks.invalidate }) }));
+vi.mock("@tanstack/react-router", () => ({
+  useRouter: () => ({ navigate: mocks.navigate, invalidate: mocks.invalidate }),
+  Link: ({ to, params, search, children, ...props }: { to: string; params: { agentId: string }; search: { coin: string }; children: ReactNode }) => <a {...props} href={`${to.replace("$agentId", encodeURIComponent(params.agentId))}?${new URLSearchParams(search)}`}>{children}</a>,
+}));
 import { AgentDashboardPage as AgentDashboardPageComponent } from "./agent-dashboard-page.js";
 import { AgentEventsProvider } from "./agent-events.js";
 let queryClient: QueryClient;
@@ -367,6 +370,23 @@ describe("Agent dashboard", () => {
     }));
     expect([...container.querySelectorAll("tbody img")].map((image) => image.getAttribute("src"))).toEqual(["/currency/BTC.svg", "/currency/ETH.svg"]);
     expect(container.textContent).toContain("@107");
+  });
+  it("links each open order symbol and logo to its instrument chart", async () => {
+    await act(async () => source().send({ ...initial, orders: [
+      { id: 1, coin: "ETH", side: "Buy", size: "1", price: "100", type: "Limit" },
+      { id: 2, coin: "xyz:TSLA", side: "Buy", size: "1", price: "100", type: "Limit" },
+      { id: 3, coin: "@107", side: "Buy", size: "1", price: "1", type: "Limit" },
+    ] }));
+    for (const coin of ["ETH", "xyz:TSLA", "@107"]) {
+      const link = container.querySelector<HTMLAnchorElement>(`a[aria-label="View ${coin} chart"]`)!;
+      const url = new URL(link.href);
+      expect(url.pathname).toBe("/agents/fixture/chart");
+      expect(url.searchParams.get("coin")).toBe(coin);
+      expect(link.textContent).toBe(coin);
+      expect(link.classList.contains("cursor-pointer")).toBe(true);
+      expect(link.closest("td")?.cellIndex).toBe(0);
+    }
+    expect(container.querySelector('a[aria-label="View ETH chart"] img')?.getAttribute("src")).toBe("/currency/ETH.svg");
   });
   it("shows relative order timestamps and toggles each timestamp to UTC and back", async () => {
     const timestamp = Date.now() - 120_000;

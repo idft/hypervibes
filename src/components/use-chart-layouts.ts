@@ -7,7 +7,7 @@ import { chartLayoutsQueryOptions } from "../web/chart-queries.js";
 import { useAgentEvent, useAgentEventsStatus } from "./agent-events.js";
 
 /** SSE snapshots are authoritative, including reconnects, agent edits and other tabs. */
-export function useChartLayouts(id: string, instruments: string[]) {
+export function useChartLayouts(id: string, instruments: string[], requestedCoin?: string) {
   const client = useQueryClient();
   const { data: layouts } = useSuspenseQuery(chartLayoutsQueryOptions(id));
   const [selected, setSelected] = useState(layouts[0]?.id ?? "");
@@ -65,18 +65,18 @@ export function useChartLayouts(id: string, instruments: string[]) {
     });
   }
   const layout = layouts.find((item) => item.id === selected) ?? layouts[0];
-  async function create(name: string, duplicate = false, defaultId?: string) {
+  async function create(name: string, duplicate = false, defaultId?: string, initialCoin?: string) {
     let layoutId = defaultId;
     return run(async (before) => {
       layoutId ??= randomUuid();
-      const result = await createChartLayout({ data: { id, layoutId, settings: { name, ...(duplicate ? {} : { coin: instruments.includes("BTC") ? "BTC" : instruments[0] ?? "BTC", interval: "1h" }) }, ...(duplicate && layout ? { sourceId: layout.id } : {}) } });
+      const result = await createChartLayout({ data: { id, layoutId, settings: { name, ...(duplicate ? {} : { coin: initialCoin && instruments.includes(initialCoin) ? initialCoin : instruments.includes("BTC") ? "BTC" : instruments[0] ?? "BTC", interval: "1h" }) }, ...(duplicate && layout ? { sourceId: layout.id } : {}) } });
       if (streamVersion.current === before) accept(result);
       if (alive.current) choose(result.id);
       return result;
     });
   }
   const initialize = useRef(false);
-  const initializeLayout = useEffectEvent(() => { void create("My chart"); });
+  const initializeLayout = useEffectEvent(() => { void create("My chart", false, undefined, requestedCoin); });
   useEffect(() => {
     if (!ready || initialize.current || !instruments.length) return;
     initialize.current = true;
@@ -94,6 +94,17 @@ export function useChartLayouts(id: string, instruments: string[]) {
       return result;
     });
   }
+  const appliedCoin = useRef<string | undefined>(undefined);
+  const applyRequestedCoin = useEffectEvent(() => {
+    if (!ready || busy.current || (requestedCoin && !layout)) return;
+    if (appliedCoin.current === requestedCoin) return;
+    // Consume each navigation once. SSE updates, undo, manual selection and
+    // conflicts must not cause the URL to reapply an edit.
+    appliedCoin.current = requestedCoin;
+    if (!requestedCoin || !instruments.includes(requestedCoin) || !layout || layout.document.coin === requestedCoin) return;
+    void change("edit", { label: "Change instrument", settings: { coin: requestedCoin } });
+  });
+  useEffect(() => { applyRequestedCoin(); }, [requestedCoin, ready, layout, pending, instruments]);
   async function remove() {
     if (!layout) return;
     await run(async (before) => {

@@ -23,8 +23,8 @@ const fixture = (id = "first", revision = 0): ChartLayout => ({ id, revision, do
 
 describe("SSE chart layouts", () => {
   let root: Root | undefined, container: HTMLDivElement, state: ReturnType<typeof useChartLayouts>, initial: ChartLayout[];
-  let client: QueryClient;
-  function Fixture() { state = useChartLayouts("agent", ["BTC"]); return null; }
+  let client: QueryClient, requestedCoin: string | undefined;
+  function Fixture() { state = useChartLayouts("agent", ["BTC", "ETH"], requestedCoin); return null; }
   const source = () => LayoutSource.instances.at(-1)!;
   async function render() {
     if (!client.getQueryData(chartLayoutsQueryOptions("agent").queryKey)) client.setQueryData(chartLayoutsQueryOptions("agent").queryKey, initial);
@@ -34,11 +34,84 @@ describe("SSE chart layouts", () => {
   async function push(layouts: ChartLayout[]) { await act(async () => source().emit("chart-layouts", layouts)); }
   beforeEach(() => {
     vi.resetAllMocks(); client = createTestQueryClient(); localStorage.clear(); LayoutSource.instances = []; vi.stubGlobal("EventSource", LayoutSource);
+    requestedCoin = undefined;
     initial = [fixture()]; container = document.createElement("div"); document.body.append(container); root = createRoot(container);
   });
   afterEach(async () => {
     if (root) await act(async () => root!.unmount());
     container.remove(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals();
+  });
+
+  it("waits for the snapshot and applies the coin to the remembered layout with its latest revision", async () => {
+    const remembered = { ...fixture("remembered", 3), document: { ...fixture().document, interval: "4h" as const, notes: "Keep these notes" } };
+    initial = [fixture(), remembered]; requestedCoin = "ETH";
+    localStorage.setItem("hypervibes:chart-layout:agent", remembered.id);
+    mocks.change.mockResolvedValue({ ...remembered, revision: 4, document: { ...remembered.document, coin: "ETH" } });
+    await render();
+    expect(mocks.change).not.toHaveBeenCalled();
+    await push(initial);
+    expect(mocks.change).toHaveBeenCalledExactlyOnceWith({ data: expect.objectContaining({ layoutId: remembered.id, revision: 3, action: "edit", edit: { label: "Change instrument", settings: { coin: "ETH" } } }) });
+    expect(state!.layout?.document).toEqual({ ...remembered.document, coin: "ETH" });
+    expect(mocks.create).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, "BTC", "UNKNOWN", "../ETH"])("does not edit for absent, unchanged or unavailable coin %s", async (coin) => {
+    requestedCoin = coin; await render(); await push(initial);
+    expect(mocks.change).not.toHaveBeenCalled(); expect(mocks.create).not.toHaveBeenCalled();
+    expect(state!.layout?.document.coin).toBe("BTC");
+  });
+
+  it("creates a fresh workspace directly with the requested instrument", async () => {
+    initial = []; requestedCoin = "ETH";
+    mocks.create.mockImplementation(async ({ data }: { data: { layoutId: string; settings: { coin: string } } }) => ({ ...fixture(data.layoutId), document: { ...fixture().document, coin: data.settings.coin } }));
+    await render(); expect(mocks.create).not.toHaveBeenCalled();
+    await push([]);
+    expect(mocks.create).toHaveBeenCalledExactlyOnceWith({ data: expect.objectContaining({ settings: { name: "My chart", coin: "ETH", interval: "1h" } }) });
+    expect(state!.layout?.document.coin).toBe("ETH"); expect(mocks.change).not.toHaveBeenCalled();
+  });
+
+  it("does not repeat a failed navigation edit after SSE, rerenders or manual changes", async () => {
+    requestedCoin = "ETH"; mocks.change.mockRejectedValueOnce(new Error("Chart changed elsewhere"));
+    await render(); await push(initial);
+    expect(state!.error).toBe("Chart changed elsewhere");
+    await push([fixture("first", 2)]); await render();
+    expect(mocks.change).toHaveBeenCalledTimes(1);
+    mocks.change.mockResolvedValueOnce(fixture("first", 3));
+    await act(async () => { await state!.change("edit", { label: "Change instrument", settings: { coin: "BTC" } }); });
+    await push([fixture("first", 3)]);
+    expect(mocks.change).toHaveBeenCalledTimes(2);
+    expect(state!.layout?.document.coin).toBe("BTC");
+  });
+
+  it("accepts later coin navigation but does not enforce a coin after undo or layout selection", async () => {
+    mocks.change.mockImplementation(async ({ data }: { data: { edit?: { settings?: { coin?: string } } } }) => ({ ...state!.layout!, revision: state!.layout!.revision + 1, document: { ...state!.layout!.document, ...data.edit?.settings } }));
+    requestedCoin = "ETH"; initial = [fixture(), fixture("second")];
+    await render(); await push(initial);
+    expect(state!.layout?.document.coin).toBe("ETH");
+    await act(async () => state!.choose("second"));
+    expect(state!.layout?.document.coin).toBe("BTC"); expect(mocks.change).toHaveBeenCalledTimes(1);
+    requestedCoin = undefined; await render();
+    requestedCoin = "ETH"; await render();
+    expect(state!.layout?.document.coin).toBe("ETH"); expect(mocks.change).toHaveBeenCalledTimes(2);
+    await push([fixture(), { ...fixture("second", 2), canRedo: true }]);
+    expect(state!.layout?.document.coin).toBe("BTC"); expect(mocks.change).toHaveBeenCalledTimes(2);
+    requestedCoin = "BTC"; await render();
+    expect(mocks.change).toHaveBeenCalledTimes(2);
+  });
+
+  it("waits for an in-flight edit before applying a new coin", async () => {
+    let finish!: (value: ChartLayout) => void;
+    mocks.change.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await render(); await push(initial);
+    await act(async () => { void state!.change("edit", { label: "Change notes", settings: { notes: "Keep" } }); });
+    requestedCoin = "ETH"; await render();
+    expect(mocks.change).toHaveBeenCalledTimes(1);
+    const saved = { ...fixture("first", 1), document: { ...fixture().document, notes: "Keep" } };
+    mocks.change.mockResolvedValueOnce({ ...saved, revision: 2, document: { ...saved.document, coin: "ETH" } });
+    await act(async () => finish(saved));
+    expect(mocks.change).toHaveBeenCalledTimes(2);
+    expect(mocks.change).toHaveBeenLastCalledWith({ data: expect.objectContaining({ revision: 1, edit: { label: "Change instrument", settings: { coin: "ETH" } } }) });
+    expect(state!.layout?.document.notes).toBe("Keep");
   });
 
   it("uses one persistent subscription, makes no polling requests, and applies reconnect snapshots", async () => {
