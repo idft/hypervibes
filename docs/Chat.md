@@ -7,6 +7,8 @@ slug: /concepts/chat
 Chat is the agent's main conversation. Use it to ask about markets, review
 account activity, or request work from sub-agents.
 
+The browser renders Markdown in both your messages and agent replies.
+
 ## Conversation controls
 
 - Send a message or queue one while the agent is busy.

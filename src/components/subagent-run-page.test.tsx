@@ -167,6 +167,30 @@ describe("sub-agent run history and details", () => {
     expect(container.textContent?.match(/Full assistant response/g)).toHaveLength(1);
     expect(RunSource.instances).toHaveLength(1);
   });
+  it("renders saved and streamed Markdown throughout a follow-up discussion", async () => {
+    const discussion = { conversationId: 8, entries: [entry(51, "pi.user", [{ role: "user", content: "**Explain** this `result`", timestamp: 1 }])], busy: true, partial: "**Checking" };
+    await act(async () => root.render(<SubagentRunPage initial={{ ...initial, discussion }} />));
+    const branch = container.querySelector('[aria-label="Follow-up discussion"]')!;
+    const user = branch.querySelector("article")!;
+    expect(user.querySelector("strong")?.textContent).toBe("Explain");
+    expect(user.querySelector("code")?.textContent).toBe("result");
+    expect(branch.querySelector('[role="status"]')?.textContent).toContain("Checking");
+    await snapshot({ ...initial, discussion: { ...discussion, partial: "**Checking** `ETH`\n\n- Review risk" } });
+    const partial = branch.querySelector('[role="status"]')!;
+    expect(partial.querySelector("strong")?.textContent).toBe("Checking");
+    expect(partial.querySelector("code")?.textContent).toBe("ETH");
+    expect(partial.querySelector("li")?.textContent).toBe("Review risk");
+    const response = entry(52, "pi.assistant", [fauxAssistantMessage("**Finished**\n\n- *Risk reviewed*")]);
+    await snapshot({ ...initial, discussion: { ...discussion, entries: [...discussion.entries, response], busy: false, partial: "" } });
+    expect(branch.querySelector('[role="status"]')).toBeNull();
+    const articles = branch.querySelectorAll("article");
+    expect(articles).toHaveLength(2);
+    expect(articles[0]!.querySelector("strong")?.textContent).toBe("Explain");
+    expect(articles[1]!.querySelector("strong")?.textContent).toBe("Finished");
+    expect(articles[1]!.querySelector("li em")?.textContent).toBe("Risk reviewed");
+    expect(branch.textContent).not.toContain("Checking");
+    expect(RunSource.instances).toHaveLength(1);
+  });
   it("shows unavailable reasons and disables submissions without discarding a draft or branch history", async () => {
     await act(async () => root.render(<SubagentRunPage initial={initial} />));
     await typeFollowup("Explain the result");

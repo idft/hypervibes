@@ -207,7 +207,7 @@ export function SubagentRunPage({ initial }: { initial: RunDetail }) {
     {canDiscuss && <section aria-label="Follow-up discussion" className="space-y-4 border-t border-zinc-800 pt-4">
       <header className="flex flex-wrap items-center gap-2"><h2 className="font-medium text-white">Follow-up discussion</h2><span className="text-xs text-zinc-500">Read-only</span></header>
       <Transcript entries={discussion?.entries ?? []} agentId={run.agentId} />
-      {(discussion?.busy || discussion?.partial) && <ChatBubble role="assistant"><p role="status" className={pre}>{discussion.partial || "Thinking…"}</p></ChatBubble>}
+      {(discussion?.busy || discussion?.partial) && <ChatBubble role="assistant"><div role="status">{discussion.partial ? <ArtifactContent agentId={run.agentId} content={discussion.partial} /> : <p className={pre}>Thinking…</p>}</div></ChatBubble>}
     </section>}
     <div ref={transcriptEnd} /></section>
     {canDiscuss && <form aria-label="Run follow-up" onSubmit={(event) => { event.preventDefault(); void sendFollowup(); }} className="shrink-0 space-y-2 rounded-2xl border border-zinc-800 bg-[#0d0d10] p-3 sm:px-6">

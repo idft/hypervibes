@@ -56,7 +56,7 @@ export function ArtifactPreviewDialog({ agentId, artifactId, onClose }: { agentI
       {error && <p role="alert" className="text-red-300">{error}</p>}
       {preview && <>
         {preview.description && <p className="text-sm text-zinc-400">{preview.description}</p>}
-        {preview.mediaType.startsWith("image/") ? <img className="max-h-[65vh] max-w-full object-contain" src={artifactContentUrl(agentId, preview.id, true)} alt={preview.title} /> : <ArtifactContent agentId={agentId} content={preview.content ?? ""} attachments={preview.attachments} />}
+        {preview.mediaType.startsWith("image/") ? <img className="max-h-[65vh] max-w-full object-contain" src={artifactContentUrl(agentId, preview.id, true)} alt={preview.title} /> : <ArtifactContent agentId={agentId} content={preview.content ?? ""} attachments={preview.attachments} format={preview.mediaType === "text/markdown" ? "markdown" : "text"} />}
         {location.offset > 0 && <button type="button" className={button} disabled={saving} onClick={() => visit({ id: preview.id, offset: 0 })}>First text portion</button>}
         {preview.nextOffset !== null && <button type="button" className={button} disabled={saving} onClick={() => visit({ id: preview.id, offset: preview.nextOffset! })}>Next text portion</button>}
         {preview.attachments.length > 0 && <section className="space-y-2"><h3 className="text-sm font-medium">Attachments</h3><div className="flex flex-wrap gap-2">{preview.attachments.map((item) => <button type="button" className={button} disabled={saving} key={item.id} onClick={() => visit({ id: item.id, offset: 0 })}>{item.title}</button>)}</div></section>}

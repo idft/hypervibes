@@ -226,6 +226,93 @@ html.agent-rail-initially-collapsed .agent-rail.agent-rail-expanded .agent-rail-
   background: linear-gradient(90deg, rgba(113, 113, 122, 0.98), rgba(161, 161, 170, 0.98));
 }
 
+.chat-markdown {
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.chat-markdown > :first-child {
+  margin-top: 0;
+}
+
+.chat-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.chat-markdown :is(h1, h2, h3, h4, h5, h6) {
+  margin: 1rem 0 0.5rem;
+  color: #f4f4f5;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.chat-markdown h1 { font-size: 1.25rem; }
+.chat-markdown h2 { font-size: 1.125rem; }
+.chat-markdown :is(h3, h4, h5, h6) { font-size: 1rem; }
+
+.chat-markdown :is(p, ul, ol, pre, blockquote) {
+  margin: 0.75rem 0;
+}
+
+.chat-markdown :is(ul, ol) { padding-left: 1.5rem; }
+.chat-markdown ul { list-style-type: disc; }
+.chat-markdown ol { list-style-type: decimal; }
+.chat-markdown li + li { margin-top: 0.25rem; }
+.chat-markdown li > :is(ul, ol) { margin: 0.25rem 0; }
+.chat-markdown .task-list-item { list-style-type: none; }
+.chat-markdown input[type="checkbox"] { margin-right: 0.4rem; accent-color: #a78bfa; }
+.chat-markdown strong { color: #f4f4f5; font-weight: 600; }
+.chat-markdown em { font-style: italic; }
+
+.chat-markdown a {
+  color: #c4b5fd;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+
+.chat-markdown a:hover { color: #ddd6fe; }
+
+.chat-markdown code {
+  border-radius: 0.25rem;
+  background: #27272a;
+  padding: 0.1rem 0.3rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.9em;
+}
+
+.chat-markdown pre {
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid #3f3f46;
+  border-radius: 0.5rem;
+  background: #09090b;
+  padding: 0.75rem;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.chat-markdown pre code { background: transparent; padding: 0; }
+
+.chat-markdown blockquote {
+  border-left: 3px solid #52525b;
+  padding-left: 0.75rem;
+  color: #a1a1aa;
+}
+
+.chat-markdown hr { margin: 1rem 0; border-color: #3f3f46; }
+.chat-markdown table { width: 100%; border-collapse: collapse; }
+
+.chat-markdown :is(th, td) {
+  min-width: 6rem;
+  border: 1px solid #3f3f46;
+  padding: 0.4rem 0.65rem;
+  text-align: left;
+}
+
+.chat-markdown th { background: #27272a; color: #f4f4f5; font-weight: 600; }
+.chat-markdown :is(pre, [role="region"]):focus-visible { outline: 2px solid #a78bfa; outline-offset: 2px; }
+
 .memory-markdown {
   line-height: 1.7;
 }

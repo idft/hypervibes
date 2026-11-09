@@ -8,7 +8,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentChat } from "../agents/agent-service.js";
 import type { ModelChoice } from "../providers/provider-service.js";
 
-const mocks = vi.hoisted(() => ({ compactAgentChat: vi.fn(), getAgentChatHistory: vi.fn(), retryAgent: vi.fn(), resetAgentChat: vi.fn(), saveSubagentSection: vi.fn(), sendAgentMessage: vi.fn(), stopAgentChat: vi.fn() }));
+const mocks = vi.hoisted(() => ({ compactAgentChat: vi.fn(), getAgentChatHistory: vi.fn(), markdownRender: vi.fn(), retryAgent: vi.fn(), resetAgentChat: vi.fn(), saveSubagentSection: vi.fn(), sendAgentMessage: vi.fn(), stopAgentChat: vi.fn() }));
+vi.mock("react-markdown", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react-markdown")>();
+  const Markdown = actual.default;
+  return { ...actual, default: (props: Parameters<typeof Markdown>[0]) => { mocks.markdownRender(); return <Markdown {...props} />; } };
+});
 vi.mock("../web/agents.js", () => mocks);
 vi.mock("../web/subagents.js", () => ({ saveSubagentSection: mocks.saveSubagentSection }));
 import { AgentChatPage as AgentChatPageComponent } from "./agent-chat-page.js";
@@ -107,6 +112,87 @@ describe("Agent chat", () => {
     expect(html).not.toContain("Enabled order tools");
     expect(html).toContain("&lt;script&gt;");
     expect(html).not.toContain("<script>");
+  });
+  it("renders Markdown in saved user and assistant messages", async () => {
+    await act(async () => current().emit("chat", { ...initial, messages: [
+      { id: "user-markdown", role: "user", text: "**Review** this `position`", failed: false },
+      { id: "assistant-markdown", role: "assistant", text: "## Findings\n\n- *Reduce* risk\n- ~~Old plan~~", failed: false },
+    ] }));
+    const articles = container.querySelectorAll('[aria-label="Conversation"] article');
+    expect(articles[0]!.querySelector("strong")?.textContent).toBe("Review");
+    expect(articles[0]!.querySelector("code")?.textContent).toBe("position");
+    expect(articles[1]!.querySelector("h2")?.textContent).toBe("Assistant");
+    expect([...articles[1]!.querySelectorAll("h2")].some((heading) => heading.textContent === "Findings")).toBe(true);
+    expect(articles[1]!.querySelectorAll("li")).toHaveLength(2);
+    expect(articles[1]!.querySelector("em")?.textContent).toBe("Reduce");
+    expect(articles[1]!.querySelector("del")?.textContent).toBe("Old plan");
+  });
+  it("renders streamed Markdown updates, including incomplete syntax, then the saved reply", async () => {
+    const conversation = container.querySelector('[aria-label="Conversation"]')!;
+    await act(async () => current().emit("chat", { ...initial, busy: true, partial: "**Checking" }));
+    expect(conversation.textContent).toContain("Checking");
+    await act(async () => current().emit("chat", { ...initial, busy: true, partial: "**Checking** `ETH`\n\n```ts\nconst price =" }));
+    expect(conversation.querySelector("strong")?.textContent).toBe("Checking");
+    expect(conversation.querySelector("pre code")?.textContent).toContain("const price =");
+    await act(async () => current().emit("chat", { ...initial, busy: true, partial: "**Checked** [market](https://example.com)" }));
+    expect(conversation.querySelector("strong")?.textContent).toBe("Checked");
+    expect(conversation.querySelector("a")?.getAttribute("href")).toBe("https://example.com");
+    expect(conversation.querySelector("pre")).toBeNull();
+    await act(async () => current().emit("chat", { ...initial, messages: [{ id: "final-markdown", role: "assistant", text: "**Done**", failed: false }] }));
+    expect(conversation.querySelectorAll("article")).toHaveLength(1);
+    expect(conversation.querySelector("strong")?.textContent).toBe("Done");
+    expect(conversation.textContent).not.toContain("Checked");
+  });
+  it("renders queued user Markdown without changing the queued source", async () => {
+    const text = "**Next** check `BTC`\n\n- Review risk";
+    await act(async () => current().emit("chat", { ...initial, busy: true, queuedMessages: [{ id: "queued-markdown", text }] }));
+    const queued = container.querySelector('[aria-label="Conversation"] article:last-child')!;
+    expect(queued.querySelector("strong")?.textContent).toBe("Next");
+    expect(queued.querySelector("code")?.textContent).toBe("BTC");
+    expect(queued.querySelector("li")?.textContent).toBe("Review risk");
+    expect(queued.querySelector("[title]")?.getAttribute("title")).toBe(text);
+    expect(queued.textContent).toContain("Queued");
+  });
+  it("does not reparse unchanged history, queued messages, or a partial reply while typing", async () => {
+    const pushed: AgentChat = { ...initial, busy: true, partial: "**Live** reply", messages: [
+      { id: "user", role: "user", text: "**Review** this market", failed: false },
+      { id: "assistant", role: "assistant", text: "## Analysis\n\n| Coin | Price |\n| --- | --- |\n| BTC | $100 |", failed: false },
+    ], queuedMessages: [{ id: "queued", text: "**Queued** question" }] };
+    await act(async () => current().emit("chat", pushed));
+    const renders = mocks.markdownRender.mock.calls.length;
+    expect(renders).toBe(4);
+    await type("D"); await type("Dr"); await type("Draft");
+    expect(container.querySelector("textarea")!.value).toBe("Draft");
+    expect(mocks.markdownRender).toHaveBeenCalledTimes(renders);
+    // New snapshots can replace message objects without changing their text.
+    await act(async () => current().emit("chat", { ...pushed, messages: pushed.messages.map((entry) => ({ ...entry })), partial: "**Updated** live reply" }));
+    expect(mocks.markdownRender).toHaveBeenCalledTimes(renders + 1);
+    expect(container.querySelector('[aria-label="Conversation"]')?.textContent).toContain("Updated live reply");
+    await act(async () => current().emit("chat", { ...pushed, messages: [pushed.messages[0]!, { ...pushed.messages[1]!, text: "**Revised** analysis" }], partial: "**Updated** live reply" }));
+    expect(mocks.markdownRender).toHaveBeenCalledTimes(renders + 2);
+    expect(container.querySelector('[aria-label="Conversation"]')?.textContent).toContain("Revised analysis");
+  });
+  it("keeps Markdown source unchanged in the plain-text composer and submission", async () => {
+    mocks.sendAgentMessage.mockResolvedValue({ submissionId: 1 });
+    const source = "  **Review** _ETH_\n\n- [market](https://example.com)\n\n```ts\nconst value = 1;\n```\n";
+    await type(source);
+    expect(container.querySelector("textarea")!.value).toBe(source);
+    expect(container.querySelector("form strong")).toBeNull();
+    expect(container.querySelector("[contenteditable]")).toBeNull();
+    await submit();
+    expect(mocks.sendAgentMessage).toHaveBeenCalledExactlyOnceWith({ data: { id: initial.agent.id, message: source, requestId: expect.any(String) } });
+  });
+  it("keeps system messages, failed replies and tool output plain", async () => {
+    await act(async () => current().emit("chat", { ...initial, messages: [
+      { id: "system-plain", role: "system", text: "**System**", failed: false },
+      { id: "failed-plain", role: "assistant", text: "**Failure**", failed: true },
+      { id: "tool-plain", role: "tool", text: "get_account", failed: false, tool: { id: "plain-call", name: "get_account", status: "done", output: "**Output**" } },
+    ] }));
+    const conversation = container.querySelector('[aria-label="Conversation"]')!;
+    expect(conversation.textContent).toContain("**System**");
+    expect(conversation.textContent).toContain("**Failure**");
+    expect(conversation.textContent).toContain("**Output**");
+    expect(conversation.querySelector("strong")).toBeNull();
   });
   it("uses a slim embedded conversation without the model, context, usage or management header", async () => {
     await act(async () => root.render(<ChatPage initial={initial} choices={choices} embedded />));

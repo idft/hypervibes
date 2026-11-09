@@ -1,7 +1,7 @@
 import { randomUuid } from "../web/random-uuid.js";
 import { Link } from "@tanstack/react-router";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import type { AgentChat, ChatEntry } from "../agents/agent-service.js";
 import type { ModelChoice } from "../providers/provider-service.js";
 import { compactAgentChat, resetAgentChat, retryAgent, sendAgentMessage, stopAgentChat } from "../web/agents.js";
@@ -27,7 +27,7 @@ function ChartContextBadge({ chart }: { chart: ChartAttachment }) {
   </p>;
 }
 
-function ChatMessage({ entry, agentId }: { entry: ChatEntry; agentId: string }) {
+const ChatMessage = memo(function ChatMessage({ entry, agentId }: { entry: ChatEntry; agentId: string }) {
   if (entry.role === "tool") return entry.tool ? <ToolCall tool={entry.tool} /> : null;
   if (entry.role === "system") {
     return <div role="presentation" className="flex items-center gap-3 py-1"><span className="h-px flex-1 bg-zinc-800" /><span className="text-xs text-zinc-500">{entry.text}</span><span className="h-px flex-1 bg-zinc-800" /></div>;
@@ -37,7 +37,7 @@ function ChatMessage({ entry, agentId }: { entry: ChatEntry; agentId: string }) 
     {entry.chart && <ChartContextBadge chart={entry.chart} />}
     {entry.failed ? <p className="whitespace-pre-wrap break-words text-sm text-red-300">{entry.text}</p> : <ArtifactContent agentId={agentId} content={entry.text} />}
   </ChatBubble>;
-}
+});
 
 function ResetContextDialog({ onCancel, onConfirm, disabled }: { onCancel: () => void; onConfirm: () => void; disabled: boolean }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -229,12 +229,12 @@ export function AgentChatPage({ initial, choices, embedded = false, visible = tr
         {!historyDone && chat.history && <div className="py-1 text-center"><button type="button" disabled={historyLoading} onClick={() => { void onLoadOlder(); }} className="cursor-pointer rounded-lg px-3 py-1 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 disabled:cursor-wait disabled:opacity-50">{historyLoading ? "Loading earlier messages…" : messages[0]?.marker === "reset" ? "View messages before reset" : "Load earlier messages"}</button></div>}
         {messages.length === 0 && <p className="py-8 text-center text-sm text-zinc-500">Start a conversation with your Agent.</p>}
         {messages.map((entry) => <ChatMessage key={entry.id} entry={entry} agentId={chat.agent.id} />)}
-        {busy && <article className="mr-8 whitespace-pre-wrap break-words rounded-xl bg-zinc-900 p-4 text-sm text-zinc-300">{chat.partial || "Thinking…"}</article>}
+        {busy && <article className="mr-8 rounded-xl bg-zinc-900 p-4 text-sm text-zinc-300">{chat.partial ? <ArtifactContent agentId={id} content={chat.partial} /> : "Thinking…"}</article>}
         {chat.queuedMessages.map((item) => (
           <article key={item.id} className="ml-8 rounded-xl bg-violet-950/40 p-4">
             <h2 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-400">You</h2>
             {item.chart && <ChartContextBadge chart={item.chart} />}
-            <p title={item.text} className="line-clamp-6 whitespace-pre-wrap break-words text-sm text-zinc-100">{item.text}</p>
+            <div title={item.text} className="line-clamp-6"><ArtifactContent agentId={id} content={item.text} /></div>
             <p className="mt-2 text-xs text-violet-300/70">Queued · sent when the response finishes</p>
           </article>
         ))}
