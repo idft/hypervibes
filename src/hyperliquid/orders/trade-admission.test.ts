@@ -11,16 +11,20 @@ import { journalDecisionAudit, windowFillAudit } from "../../memory/decision-aud
 import { OrderService } from "./order-service.js";
 import { RiskSettingsService } from "./risk-settings.js";
 import type { OrderInput } from "./order-contracts.js";
+import { Check } from "typebox/value";
+import { HostPreflightSchema } from "./order-preflight.js";
 const address = `0x${"ab".repeat(20)}`;
 const protectedOrder: OrderInput = { symbol: "BTC", side: "buy", order_type: "limit", size: "0.001", price: "100000", take_profits: [{ trigger_price: "110000", size: "0.001" }], stop_losses: [{ trigger_price: "90000", size: "0.001" }] };
 describe("persisted order admission boundary", () => {
   let f: Awaited<ReturnType<typeof memoryFixture>>, execution: ExecutionContextService, service: OrderService, risk: RiskSettingsService;
   let resting: { coin: string; oid: number; sz: string; origSz?: string; limitPx: string; reduceOnly: boolean; cloid?: string }[];
   let root: SubagentRow, positions: { coin: string; szi: string }[], now: number, sends: number, failTransport: boolean;
+  let btcMid: string, failReads: Set<string>, onMids: (() => Promise<void>) | undefined, authorityReads: number;
   beforeEach(async () => {
     f = await memoryFixture();
     await f.db.run("UPDATE hv_agents SET state='ready' WHERE id='agent'");
     now = f.now + 100000; sends = 0; failTransport = false; positions = []; resting = [];
+    btcMid = "100000"; failReads = new Set(); onMids = undefined; authorityReads = 0;
     vi.spyOn(Date, "now").mockImplementation(() => now);
     await f.db.run("INSERT INTO hv_subagents(id,agent_id,kind,name,instructions,provider,model_id,tools,created_at,updated_at) VALUES ('root','agent','orchestrator','Root','Observe','faux','faux',?,0,0)", JSON.stringify(["record_trade_decision", "submit_orders", "cancel_orders", "cancel_all_orders"]));
     root = (await applicationDatabase(f.db).select().from(hvSubagents).where(eq(hvSubagents.id, "root")).get())!;
@@ -39,15 +43,16 @@ describe("persisted order admission boundary", () => {
         if (failTransport) throw new Error("Lost after venue acceptance");
         return Response.json({ status: "ok", response: { type: "order", data: { statuses: (body.action.orders ?? []).map((_, index) => index ? "waitingForFill" : { filled: { oid: 123, totalSz: "0.001", avgPx: "100000" } }) } } });
       }
+      if (body.type && failReads.has(body.type)) throw new Error(`Fixture read failure: ${body.type}`);
       if (body.type === "meta") return Response.json({ universe: [{ name: "BTC", szDecimals: 5 }, { name: "ETH", szDecimals: 4 }] });
-      if (body.type === "allMids") return Response.json({ BTC: "100000", ETH: "2000" });
+      if (body.type === "allMids") { await onMids?.(); return Response.json({ BTC: btcMid, ETH: "2000" }); }
       if (body.type === "clearinghouseState") return Response.json({ marginSummary: { accountValue: "1000" }, assetPositions: positions.map((position) => ({ position: { ...position, entryPx: "100000" } })) });
       if (body.type === "spotClearinghouseState") return Response.json({ balances: [] });
       if (body.type === "frontendOpenOrders") return Response.json(resting);
       if (body.type === "orderStatus") return Response.json({ status: "unknownOid" });
       throw new Error(`Unexpected request ${body.type}`);
     }));
-    service = new OrderService(f.db, new HttpTransport(), { account: async () => address, authority: async () => ({ account: address, privateKey: `0x${"12".repeat(32)}`, builder: { b: `0x${"ef".repeat(20)}`, f: 10 } }) });
+    service = new OrderService(f.db, new HttpTransport(), { account: async () => address, authority: async () => { authorityReads++; return { account: address, privateKey: `0x${"12".repeat(32)}`, builder: { b: `0x${"ef".repeat(20)}` as `0x${string}`, f: 10 } }; } });
     service.installAdmission(execution); await service.recover(); service.start();
   });
   afterEach(async () => { await service.close(); await f.close(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
@@ -189,12 +194,157 @@ describe("persisted order admission boundary", () => {
     await service.submit("owner", "agent", { request_id: "always-reduce", orders: [{ symbol: "BTC", side: "sell", order_type: "limit", size: "0.001", price: "100000", reduce_only: true }] }, undefined, a.handle);
     expect(sends).toBe(2);
   });
+  it("reports exact BTC host-cap results and observes cap changes without prompts", async () => {
+    const a = await authority(); btcMid = "76096";
+    await enabled({ maxOrderNotional: "500", maxTotalNotional: "1000" });
+    const order: OrderInput = { symbol: "BTC", side: "buy", order_type: "limit", size: "0.01", price: "76096" };
+    const blocked = await service.preflight("owner", "agent", { orders: [order] }, a.handle);
+    expect(blocked.status).toBe("blocked");
+    expect(blocked.orders[0]).toMatchObject({ openingNotional: "760.96", orderIndex: 0 });
+    expect(blocked.checks).toContainEqual(expect.objectContaining({ code: "max_order_notional_exceeded", orderIndexes: [0] }));
+    const small = await service.preflight("owner", "agent", { orders: [{ ...order, size: "0.003" }] }, a.handle);
+    expect(small.status).toBe("pass");
+    expect(small.orders[0]!.openingNotional).toBe("228.288");
+    expect(small.planFingerprint).not.toBe(blocked.planFingerprint);
+    await enabled({ maxOrderNotional: "800", maxTotalNotional: "1000" });
+    const raised = await service.preflight("owner", "agent", { orders: [order] }, a.handle);
+    expect(raised.status).toBe("pass");
+    expect(raised.policyRevision).not.toBe(blocked.policyRevision);
+    expect(raised.planFingerprint).toBe(blocked.planFingerprint);
+    for (const report of [blocked, small, raised]) expect(Check(HostPreflightSchema, report)).toBe(true);
+    expect(authorityReads).toBe(0);
+    expect(sends).toBe(0);
+    for (const table of ["hv_order_requests", "hv_order_actions", "hv_order_items", "hv_order_events", "hv_exchange_nonces"]) {
+      expect(await f.db.get(`SELECT count(*) AS total FROM ${table}`)).toEqual({ total: 0 });
+    }
+  });
+  it("uses the same gross batch, position, pending and protection accounting in preflight", async () => {
+    const a = await authority();
+    await enabled({ maxOrderNotional: "150", maxTotalNotional: "250" });
+    const batch = await service.preflight("owner", "agent", { orders: [protectedOrder, protectedOrder, protectedOrder] }, a.handle);
+    expect(batch.status).toBe("blocked");
+    expect(batch.aggregate.projectedExposure).toBe("300");
+    expect(batch.checks).toContainEqual(expect.objectContaining({ code: "total_notional", status: "blocked", orderIndexes: [0, 1, 2] }));
+    const first = await service.preflight("owner", "agent", { orders: [protectedOrder] }, a.handle);
+    expect(first.aggregate.projectedExposure).toBe("100"); // Attached TP/SL are not extra opening orders.
+    await service.submit("owner", "agent", { request_id: "pending-for-preflight", orders: [protectedOrder] }, undefined, a.handle);
+    positions = [{ coin: "BTC", szi: "-0.001" }];
+    const consumed = await service.preflight("owner", "agent", { orders: [protectedOrder] }, a.handle);
+    expect(consumed.status).toBe("blocked");
+    expect(consumed.aggregate.projectedExposure).toBe("300");
+    // Non-reduce-only reversal orders count in full, not just the net opening portion.
+    const reversal = await service.preflight("owner", "agent", { orders: [{ ...protectedOrder, size: "0.002", take_profits: [], stop_losses: [] }] }, a.handle);
+    expect(reversal.aggregate.projectedExposure).toBe("400");
+    await enabled({ tradingEnabled: false, maxOrderNotional: "1", maxTotalNotional: "1" });
+    const protective = await service.preflight("owner", "agent", { orders: [{ symbol: "BTC", side: "buy", order_type: "stop_loss", size: "0.001", trigger_price: "110000" }] }, a.handle);
+    expect(protective.status).toBe("pass");
+    expect(protective.orders[0]).toMatchObject({ reduceOnly: true, openingNotional: "0" });
+    expect(sends).toBe(1);
+  });
+  it("uses exact decimal boundaries and reports specific unknown evidence", async () => {
+    const a = await authority(); btcMid = "76096";
+    const order: OrderInput = { symbol: "BTC", side: "buy", order_type: "limit", size: "0.003", price: "76096" };
+    await enabled({ maxOrderNotional: "228.288", maxTotalNotional: "228.288" });
+    expect((await service.preflight("owner", "agent", { orders: [order] }, a.handle)).status).toBe("pass");
+    await enabled({ maxOrderNotional: "228.287999999999999999999999" });
+    expect((await service.preflight("owner", "agent", { orders: [order] }, a.handle)).status).toBe("blocked");
+    await enabled({ maxOrderNotional: "500", maxTotalNotional: "1000" });
+    failReads.add("allMids");
+    const quotes = await service.preflight("owner", "agent", { orders: [order] }, a.handle);
+    expect(quotes.status).toBe("unknown");
+    expect(quotes.checks).toContainEqual(expect.objectContaining({ code: "market_quotes_unknown", status: "unknown" }));
+    failReads.clear(); failReads.add("clearinghouseState");
+    const positionsUnknown = await service.preflight("owner", "agent", { orders: [order] }, a.handle);
+    expect(positionsUnknown.status).toBe("unknown");
+    expect(positionsUnknown.checks).toContainEqual(expect.objectContaining({ code: "total_exposure_unknown", status: "unknown" }));
+    failReads.clear();
+    const precision = await service.preflight("owner", "agent", { orders: [{ ...order, size: "0.003001" }] }, a.handle);
+    expect(precision.status).toBe("blocked");
+    expect(sends).toBe(0);
+  });
+  it("revalidates policy changes after preflight and retains completed replay provenance", async () => {
+    const a = await authority();
+    await enabled({ maxOrderNotional: "1000" });
+    const input = { request_id: "preflight-policy-change", orders: [protectedOrder] };
+    const before = await service.preflight("owner", "agent", { orders: input.orders }, a.handle);
+    expect(before.status).toBe("pass");
+    await enabled({ maxOrderNotional: "50" });
+    await expect(service.submit("owner", "agent", input, undefined, a.handle)).rejects.toMatchObject({ phase: "host_pre_send", code: "host_policy_blocked" });
+    expect(await service.store.request("agent", input.request_id)).toBeUndefined();
+    await enabled({ maxOrderNotional: "1000" });
+    const result = await service.submit("owner", "agent", input, undefined, a.handle);
+    const auditBefore = await f.db.all("SELECT * FROM hv_order_events WHERE source='host_validation' ORDER BY id");
+    expect(auditBefore.length).toBeGreaterThan(0);
+    expect(JSON.stringify(auditBefore)).toContain(before.planFingerprint!);
+    await enabled({ tradingEnabled: false, maxOrderNotional: "1" });
+    expect(await service.submit("owner", "agent", input, undefined, a.handle)).toEqual(result);
+    expect(await f.db.all("SELECT * FROM hv_order_events WHERE source='host_validation' ORDER BY id")).toEqual(auditBefore);
+    expect(sends).toBe(1);
+  });
+  it("rejects a policy change during delayed valuation and at the submission-intent boundary", async () => {
+    const a = await authority();
+    await enabled({ maxOrderNotional: "1000" });
+    onMids = async () => { onMids = undefined; await enabled({ tradingEnabled: false, maxOrderNotional: "50" }); };
+    await expect(service.submit("owner", "agent", { request_id: "changed-during-valuation", orders: [protectedOrder] }, undefined, a.handle)).rejects.toMatchObject({ phase: "host_pre_send", report: { status: "unknown", checks: expect.arrayContaining([expect.objectContaining({ code: "policy_changed_during_validation" })]) } });
+    expect(await service.store.request("agent", "changed-during-valuation")).toBeUndefined();
+    await enabled({ maxOrderNotional: "1000" });
+    const begin = service.store.begin.bind(service.store);
+    vi.spyOn(service.store, "begin").mockImplementationOnce(async (...args) => {
+      await enabled({ tradingEnabled: false });
+      return begin(...args);
+    });
+    await expect(service.submit("owner", "agent", { request_id: "changed-before-intent", orders: [protectedOrder] }, undefined, a.handle)).rejects.toMatchObject({ phase: "host_pre_send", report: { status: "unknown", checks: expect.arrayContaining([expect.objectContaining({ code: "policy_changed_before_send" })]) } });
+    expect(await f.db.get("SELECT count(*) AS total FROM hv_order_events WHERE source='submission_intent'")).toEqual({ total: 0 });
+    expect(sends).toBe(0);
+  });
+  it("distinguishes unlimited, missing, malformed and failed policy reads during preflight", async () => {
+    const a = await authority();
+    await enabled();
+    const unlimited = await service.preflight("owner", "agent", { orders: [protectedOrder] }, a.handle);
+    expect(unlimited.status).toBe("pass");
+    expect(unlimited.hostRisk.maxOrderNotional).toMatchObject({ status: "unlimited", value: null });
+    await f.db.run("DELETE FROM hv_risk_settings WHERE agent_id='agent'");
+    const missing = await service.preflight("owner", "agent", { orders: [protectedOrder] }, a.handle);
+    expect(missing.status).toBe("blocked");
+    expect(missing.hostRisk.tradingEnabled.value).toBe(false);
+    expect(missing.hostRisk.maxOrderNotional).toMatchObject({ status: "unknown", value: null });
+    await enabled();
+    await f.db.run("UPDATE hv_risk_settings SET max_order_notional='' WHERE agent_id='agent'");
+    const malformed = await service.preflight("owner", "agent", { orders: [protectedOrder] }, a.handle);
+    expect(malformed.status).toBe("unknown");
+    expect(malformed.hostRisk.status).toBe("malformed");
+    expect(malformed.policyRevision).toBeNull();
+    const originalGet = f.db.get.bind(f.db);
+    vi.spyOn(f.db, "get").mockImplementation(async (sql, ...params) => {
+      if (sql.includes("hv_risk_settings")) throw new Error("Fixture settings read failed");
+      return originalGet(sql, ...params);
+    });
+    const failed = await service.preflight("owner", "agent", { orders: [protectedOrder] }, a.handle);
+    expect(failed.status).toBe("unknown");
+    expect(failed.hostRisk.status).toBe("read_failed");
+    expect(sends).toBe(0);
+  });
+  it("supports read-only planning without submit permission and blocks oversized protected drafts", async () => {
+    const analyst = (await applicationDatabase(f.db).select().from(hvSubagents).where(eq(hvSubagents.id, "analyst")).get())!;
+    const a = await authority(analyst, 1);
+    btcMid = "76096";
+    await enabled({ maxOrderNotional: "500" });
+    const draft = await service.plan("owner", "agent", { instrument: "BTC", side: "buy", entry_style: "limit", limit_price: "76096", size: "0.01", take_profit_price: "80000", stop_loss_price: "70000" }, a.handle);
+    expect(draft.hostPreflight.status).toBe("blocked");
+    expect(draft.orders[0]!.size).toBe("0.01");
+    expect(draft.hostPreflight.policyRevision).not.toBeNull();
+    expect(sends).toBe(0);
+  });
   it("retains uncertain-outcome behavior and request-ID deduplication", async () => {
     await enabled();
     const a = await authority();
     const input = { request_id: "unknown", orders: [protectedOrder] };
     failTransport = true;
     expect((await service.submit("owner", "agent", input, undefined, a.handle)).uncertain).toBe(true);
+    const preflight = await service.preflight("owner", "agent", { orders: [protectedOrder] }, a.handle);
+    expect(preflight.status).toBe("unknown");
+    expect(preflight.checks).toContainEqual(expect.objectContaining({ code: "submission_outcome_unknown", status: "unknown" }));
+    expect(await f.db.get("SELECT count(*) AS total FROM hv_order_requests")).toEqual({ total: 1 });
     now += 900001;
     expect((await service.submit("owner", "agent", input, undefined, a.handle)).uncertain).toBe(true);
     await expect(service.submit("owner", "agent", { ...input, request_id: "blind-retry" }, undefined, a.handle)).rejects.toThrow("unknown outcome");

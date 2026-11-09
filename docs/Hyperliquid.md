@@ -57,6 +57,35 @@ for a specific main-DEX perpetual. Buy/sell capacity is not a maximum new-positi
 size, a recommendation, or an acceptance guarantee. Unknown values must not be
 used for sizing. Risk limits still apply.
 
+## Host risk and preflight
+
+`get_trading_capacity.hostRisk` reports this Agent's host limits separately from
+venue capacity. A configured numeric cap is an exact USDC decimal string;
+`unlimited` means no configured cap, while `unknown` means unavailable evidence,
+not zero or unlimited. Keep money as exact decimal strings, not rounded
+floating-point values. The policy revision identifies the current authoritative
+risk-setting content, not a worker's frozen instructions or an approval token.
+
+`prepare_protected_entry.hostPreflight` checks the draft without placing orders.
+The optional, separately selectable `preflight_orders` tool checks your own
+proposed orders. Neither tool reserves capacity, enables trading, changes
+permissions, or guarantees acceptance or a fill. See [tool selection](MCPTools.md).
+
+Host checks retain conservative gross-exposure accounting: positions plus
+non-reduce-only open orders and local pending or uncertain entries. Entry
+notional uses the higher of the current midpoint and the prepared price. Matching
+local and venue orders are deduplicated; recent fills can briefly count twice
+while snapshots catch up. Opposing entries do not create netting credit.
+Reduce-only orders do not consume opening-exposure capacity. This is not venue
+margin capacity, a recommended size, or enforcement of strategy, sizing advice,
+or TP/SL policy.
+
+The preflight tool transcript records the exact normalized orders, their
+fingerprint, and the policy revision used for the check. `submit_orders` still
+validates current settings before sending; actual submissions record authoritative
+validation in the existing order events. Replay keeps the recorded outcome,
+not a newly calculated approval. Check current evidence before a new submission.
+
 ## Stopping activity and closing positions
 
 [Emergency stop](Agents.md#emergency-stop-and-re-enable) disables the app agent

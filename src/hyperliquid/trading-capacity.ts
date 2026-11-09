@@ -2,6 +2,7 @@ import { InfoClient, type HttpTransport } from "@nktkas/hyperliquid";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { HyperliquidError } from "./errors.js";
+import { HostRiskSchema } from "./orders/host-risk.js";
 
 // Unlike $, this end assertion cannot accept a trailing line terminator.
 const decimal = Type.String({ pattern: "^-?[0-9]+(\\.[0-9]+)?(?![\\s\\S])" });
@@ -44,6 +45,9 @@ const reasonSchema = Type.Object({
 });
 
 export const TradingCapacitySchema = Type.Object({
+  // The standalone venue loader has no Agent identity. The Agent-bound service
+  // always supplies this additive policy observation after ownership resolution.
+  hostRisk: Type.Optional(HostRiskSchema),
   address: Type.Union([addressSchema, Type.Null()]), instrument: Type.String(),
   scope: Type.Literal("main-dex-perpetuals"), observedAt: Type.Integer(),
   capacityStatus: Type.Union([Type.Literal("observed"), Type.Literal("unavailable")]),

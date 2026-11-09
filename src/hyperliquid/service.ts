@@ -5,7 +5,8 @@ import type { TradingAuthority } from "./orders/order-service.js";
 import { hvWalletAddresses } from "../db/auth-schema.js";
 import { HttpTransport, InfoClient } from "@nktkas/hyperliquid";
 import { loadAccountStatus } from "./account-status.js";
-import { loadTradingCapacity } from "./trading-capacity.js";
+import { loadTradingCapacity, type TradingCapacity } from "./trading-capacity.js";
+import { observeHostRisk } from "./orders/risk-settings.js";
 import type { JournalService } from "./journal-service.js";
 import type { ChartFillRange } from "../charts/trading-contracts.js";
 import { loadAgentDashboard, type AgentDashboard } from "./agent-dashboard.js";
@@ -17,6 +18,7 @@ import type { EncryptionKeySetting } from "../config.js";
 import type { ApplicationDatabase } from "../db/shared-database.js";
 import type { FastifyBaseLogger } from "fastify";
 import { hvAgents } from "../db/agent-schema.js";
+import { hvRiskSettings } from "../db/risk-schema.js";
 import { hvHyperliquidSettings, type HyperliquidSettingsRow } from "../db/exchange-schema.js";
 import {
   accountModeError,
@@ -230,10 +232,24 @@ export class HyperliquidService {
   }
 
   /** Read-only capacity for the host-resolved account; no signer or trading authority. */
-  async agentTradingCapacity(userId: string, id: string, instrument: string, signal?: AbortSignal) {
+  async agentTradingCapacity(userId: string, id: string, instrument: string, signal?: AbortSignal): Promise<TradingCapacity> {
     if (this.stopped) throw new HyperliquidError("Hyperliquid service is closed", 503);
-    const address = await this.dashboardAccount(userId, id);
-    return loadTradingCapacity(this.transport, address, instrument, signal);
+    const boundId = agentId(id);
+    const address = await this.dashboardAccount(userId, boundId);
+    const [capacity, hostRisk] = await Promise.all([
+      loadTradingCapacity(this.transport, address, instrument, signal),
+      // Raw SQL expressions bypass Drizzle's boolean/JSON coercion. Validate the
+      // persisted representation, including malformed values, before hashing it.
+      observeHostRisk(boundId, () => this.db.select({
+        trading_enabled: sql<unknown>`${hvRiskSettings.tradingEnabled}`,
+        allowed_instruments: sql<unknown>`${hvRiskSettings.allowedInstruments}`,
+        max_order_notional: sql<unknown>`${hvRiskSettings.maxOrderNotional}`,
+        max_total_notional: sql<unknown>`${hvRiskSettings.maxTotalNotional}`,
+        updated_at: sql<unknown>`${hvRiskSettings.updatedAt}`,
+      }).from(hvRiskSettings).where(eq(hvRiskSettings.agentId, boundId)).get()),
+    ]);
+    signal?.throwIfAborted();
+    return { ...capacity, hostRisk };
   }
 
   async agentDashboard(userId: string, id: string) {

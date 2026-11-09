@@ -13,6 +13,9 @@ import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
 import { BUILDER_RECIPIENT } from "./constants.js";
 import { HyperliquidError } from "./errors.js";
+import { Check } from "typebox/value";
+import { RiskSettingsService } from "./orders/risk-settings.js";
+import { TradingCapacitySchema } from "./trading-capacity.js";
 import type { AccountFeedEvents } from "./live-dashboard.js";
 
 const twapReads = vi.hoisted(() => vi.fn(async (user: string, dex: string) => ({ data: { user, dex, states: [] }, receivedAt: Date.now() })));
@@ -188,6 +191,9 @@ describe("Hyperliquid account service", () => {
     const one = await runtime.agents.create(user.id, "First", randomUUID(), address);
     const two = await runtime.agents.create(user.id, "Second", randomUUID(), other);
     const authority = vi.spyOn(runtime.hyperliquid, "orderAuthority");
+    const risk = new RiskSettingsService(runtime.database);
+    await risk.save(one.id, { tradingEnabled: true, allowedInstruments: ["ETH"], maxOrderNotional: "12345678901234567890.12345678901234567890", maxTotalNotional: null });
+    await risk.save(two.id, { tradingEnabled: false, allowedInstruments: null, maxOrderNotional: null, maxTotalNotional: "99.000000000000000001" });
     const fetcher = vi.fn(async (_input: unknown, init: RequestInit) => {
       const body = JSON.parse(String(init.body)) as { type: string; user?: string; coin?: string };
       if (body.type === "meta") return Response.json({ universe: [{ name: "ETH" }] });
@@ -200,14 +206,46 @@ describe("Hyperliquid account service", () => {
     });
     vi.stubGlobal("fetch", fetcher);
     for (const [agent, account] of [[one, address], [two, other]] as const) {
-      const result = await runtime.hyperliquid.agentTradingCapacity(user.id, agent.id, "ETH");
+      const result = await runtime.hyperliquid.agentTradingCapacity(user.id, agent.id.toUpperCase(), "ETH");
       expect(result).toMatchObject({ address: account, instrument: "ETH", accountAbstraction: "unifiedAccount", activeAssetData: { user: account, maxTradeSzs: ["0.123456789", "0.2"] } });
+      expect(Check(TradingCapacitySchema, result)).toBe(true);
+      expect(result.hostRisk).toEqual({ ...await risk.observe(agent.id), observedAt: expect.any(Number) });
+      expect(result.hostRisk).toMatchObject({ agentId: agent.id, status: "configured", source: "hv_risk_settings",
+        tradingEnabled: { status: "configured", value: agent.id === one.id },
+        maxOrderNotional: { status: agent.id === one.id ? "configured" : "unlimited", value: agent.id === one.id ? "12345678901234567890.12345678901234567890" : null },
+      });
     }
     expect(authority).not.toHaveBeenCalled();
     expect(fetcher).toHaveBeenCalledTimes(6);
     await runtime.hyperliquid.close();
     await expect(runtime.hyperliquid.agentTradingCapacity(user.id, one.id, "ETH")).rejects.toMatchObject({ status: 503 });
     expect(fetcher).toHaveBeenCalledTimes(6);
+  });
+
+  it("keeps current host policy separate from unavailable venue data and unknown settings", async () => {
+    const agent = await runtime.agents.create(user.id, "Policy", randomUUID(), user.walletAddress);
+    const risk = new RiskSettingsService(runtime.database);
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(null)));
+    const missing = await runtime.hyperliquid.agentTradingCapacity(user.id, agent.id, "ETH");
+    expect(missing).toMatchObject({ capacityStatus: "unavailable", hostRisk: { status: "missing", policyRevision: null,
+      tradingEnabled: { status: "configured", value: false, source: "host default: missing settings" }, maxOrderNotional: { status: "unknown", value: null },
+    } });
+    const input = { tradingEnabled: true, allowedInstruments: ["ETH"], maxOrderNotional: "100.000000000000000001", maxTotalNotional: null };
+    await risk.save(agent.id, input);
+    const configured = await runtime.hyperliquid.agentTradingCapacity(user.id, agent.id, "ETH");
+    expect(configured).toMatchObject({ capacityStatus: "unavailable", hostRisk: { status: "configured", maxOrderNotional: { value: input.maxOrderNotional } } });
+    await runtime.database.run("UPDATE hv_risk_settings SET max_order_notional='' WHERE agent_id=?", agent.id);
+    const malformed = await runtime.hyperliquid.agentTradingCapacity(user.id, agent.id, "ETH");
+    expect(malformed).toMatchObject({ hostRisk: { status: "malformed", policyRevision: null, tradingEnabled: { status: "unknown", value: null }, maxOrderNotional: { status: "unknown", value: null } } });
+    const query = runtime.database.query.bind(runtime.database);
+    const failure = vi.spyOn(runtime.database, "query").mockImplementation((sql, params, method) => /from\s+"?hv_risk_settings/i.test(sql)
+      ? Promise.reject(new Error("private read failure")) : query(sql, params, method));
+    try {
+      const failed = await runtime.hyperliquid.agentTradingCapacity(user.id, agent.id, "ETH");
+      expect(failed).toMatchObject({ hostRisk: { status: "read_failed", policyRevision: null, updatedAt: null } });
+      expect(Check(TradingCapacitySchema, failed)).toBe(true);
+      expect(JSON.stringify(failed.hostRisk)).not.toContain("private read failure");
+    } finally { failure.mockRestore(); }
   });
 
   async function signingFixture() {

@@ -1,13 +1,13 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { InfoClient, FrontendOpenOrdersResponse } from "@nktkas/hyperliquid";
 import { HyperliquidError } from "../errors.js";
-import { compare, guardPrice, price, size } from "./order-math.js";
+import { compare, decimal, guardPrice, price, size } from "./order-math.js";
 import type { OrderInput, OrderView } from "./order-contracts.js";
 import type { PreparedAction, WireOrder } from "./order-store.js";
 
-export function newView(requestId: string, symbol: string, kind: string): OrderView {
-  return { id: randomUUID(), requestId, symbol, side: "", kind, size: null, price: null, triggerPrice: null, reduceOnly: false, cloid: null, exchangeOid: null,
-    commandStatus: "not_sent", orderStatus: "not_sent", filledSize: null, averageFillPrice: null, updatedAt: Date.now(), venueTimestamp: null, source: "intent", error: null };
+export function newView(requestId: string, symbol: string, kind: string, readOnly = false): OrderView {
+  return { id: readOnly ? "" : randomUUID(), requestId: readOnly ? null : requestId, symbol, side: "", kind, size: null, price: null, triggerPrice: null, reduceOnly: false, cloid: null, exchangeOid: null,
+    commandStatus: "not_sent", orderStatus: "not_sent", filledSize: null, averageFillPrice: null, updatedAt: Date.now(), venueTimestamp: null, source: readOnly ? "normalization" : "intent", error: null };
 }
 export function liveView(order: FrontendOpenOrdersResponse[number], status = "open", timestamp: number | null = null): OrderView {
   if (!Number.isSafeInteger(order.oid) || order.oid <= 0) throw new HyperliquidError("Exchange returned an unsafe order ID.", 502);
@@ -30,10 +30,14 @@ export async function instruments(info: InfoClient, signal: AbortSignal) {
 export type Instruments = Awaited<ReturnType<typeof instruments>>;
 export function instrument(meta: Instruments, symbol: string) {
   const entry = meta.get(symbol);
-  if (!entry || !isPerpetual(symbol) || entry.isDelisted || !Number.isInteger(entry.szDecimals) || entry.szDecimals < 0 || entry.szDecimals > 6) throw new HyperliquidError(`Unknown, delisted, or unsupported main-DEX perpetual: ${symbol}`);
+  if (!entry || !isPerpetual(symbol) || entry.isDelisted) throw new HyperliquidError(`Unknown, delisted, or unsupported main-DEX perpetual: ${symbol}`);
+  if (!Number.isInteger(entry.szDecimals) || entry.szDecimals < 0 || entry.szDecimals > 6) throw new HyperliquidError(`Exchange size precision for ${symbol} is unavailable or unsupported`, 503);
   return entry;
 }
-export async function prepareSubmit(info: InfoClient, requestId: string, inputs: OrderInput[], builder: { b: `0x${string}`; f: number }, signal: AbortSignal): Promise<PreparedAction[]> {
+/** Read-only normalization uses the same arithmetic without builder authority or generated IDs. */
+export async function prepareSubmit(info: InfoClient, requestId: string, inputs: OrderInput[], builder: { b: `0x${string}`; f: number } | undefined, signal: AbortSignal, options: { readOnly?: boolean } = {}): Promise<PreparedAction[]> {
+  const readOnly = options.readOnly === true;
+  if (!readOnly && !builder) throw new HyperliquidError("Submission requires builder authority", 503);
   const meta = await instruments(info, signal);
   const mids = inputs.some((input) => input.order_type === "market") ? await info.allMids({ dex: "" }, signal) : {};
   return inputs.map((input) => {
@@ -46,14 +50,22 @@ export async function prepareSubmit(info: InfoClient, requestId: string, inputs:
     if (input.reduce_only && attached.length) throw new HyperliquidError("Attach TP/SL only to an opening entry; use standalone reduce-only triggers to protect an existing position.");
     const orders: WireOrder[] = [], items: OrderView[] = [];
     const add = (kind: string, side: boolean, qty: string, px: string, reduce: boolean, type: WireOrder["t"], trigger: string | null = null) => {
-      const cloid = `0x${randomBytes(16).toString("hex")}` as const;
-      orders.push({ a: entry.asset, b: side, p: px, s: qty, r: reduce, t: type, c: cloid });
-      items.push({ ...newView(requestId, input.symbol, kind), side: side ? "buy" : "sell", size: qty, price: px, triggerPrice: trigger, reduceOnly: reduce, cloid });
+      const cloid = readOnly ? null : `0x${randomBytes(16).toString("hex")}` as const;
+      orders.push({ a: entry.asset, b: side, p: px, s: qty, r: reduce, t: type, ...(cloid ? { c: cloid } : {}) });
+      items.push({ ...newView(requestId, input.symbol, kind, readOnly), side: side ? "buy" : "sell", size: qty, price: px, triggerPrice: trigger, reduceOnly: reduce, cloid });
     };
     if (input.order_type === "limit" || input.order_type === "market") {
       if (input.trigger_price !== undefined) throw new HyperliquidError("Use trigger_price only for standalone triggers.");
       if (input.order_type === "market" && (input.price !== undefined || input.time_in_force !== undefined)) throw new HyperliquidError("Market entries use a 0.5% guarded IOC; omit price/time_in_force.");
-      const px = input.order_type === "market" ? guardPrice(mids[input.symbol] ?? "", buy, entry.szDecimals) : price(input.price ?? "", entry.szDecimals);
+      let mid: string | undefined;
+      if (input.order_type === "market") {
+        try {
+          mid = mids[input.symbol];
+          if (typeof mid !== "string") throw new Error("Missing venue mid");
+          decimal(mid);
+        } catch { throw new HyperliquidError(`Current market quote for ${input.symbol} unavailable or malformed`, 503); }
+      }
+      const px = input.order_type === "market" ? guardPrice(mid!, buy, entry.szDecimals) : price(input.price ?? "", entry.szDecimals);
       const tif = input.order_type === "market" ? "Ioc" : input.time_in_force === "ioc" ? "Ioc" : input.time_in_force === "alo" ? "Alo" : "Gtc";
       add(input.order_type, buy, amount, px, input.reduce_only ?? false, { limit: { tif } });
       const trigger = (leg: NonNullable<OrderInput["take_profits"]>[number], kind: "tp" | "sl") => {
@@ -76,7 +88,7 @@ export async function prepareSubmit(info: InfoClient, requestId: string, inputs:
       const px = isMarket ? guardPrice(triggerPx, buy, entry.szDecimals, 1000) : price(input.price!, entry.szDecimals);
       add(input.order_type, buy, amount, px, true, { trigger: { triggerPx, isMarket, tpsl: input.order_type === "take_profit" ? "tp" : "sl" } }, triggerPx);
     } else throw new HyperliquidError("Unsupported order_type.");
-    return { payload: { kind: "submit", orders, grouping: attached.length ? "normalTpsl" : "na", builder }, items };
+    return { payload: { kind: "submit", orders, grouping: attached.length ? "normalTpsl" : "na", ...(!readOnly && builder ? { builder } : {}) }, items };
   });
 }
 

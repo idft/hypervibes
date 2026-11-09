@@ -5,12 +5,14 @@ import { hvExchangeNonces, hvOrderActions, hvOrderEvents, hvOrderItems, hvOrderR
 import { applicationDatabase, type SharedDatabase } from "../../db/shared-database.js";
 import { HyperliquidError } from "../errors.js";
 import type { OrderView } from "./order-contracts.js";
+import { HostPolicyError, type HostPreflight } from "./order-preflight.js";
+import { observeHostRisk } from "./risk-settings.js";
 import type { NotificationService } from "../../notifications/notification-service.js";
 import type { ExchangeClient } from "@nktkas/hyperliquid";
 
 export type WireOrder = Parameters<ExchangeClient["order"]>[0]["orders"][number];
 export type PreparedPayload =
-  | { kind: "submit"; orders: WireOrder[]; grouping: "na" | "normalTpsl"; builder: { b: `0x${string}`; f: number } }
+  | { kind: "submit"; orders: WireOrder[]; grouping: "na" | "normalTpsl"; builder?: { b: `0x${string}`; f: number } }
   | { kind: "cancel"; cancels: { a: number; o: number }[] };
 export type PreparedAction = { payload: PreparedPayload; items: OrderView[] };
 export type RequestRow = typeof hvOrderRequests.$inferSelect;
@@ -32,7 +34,7 @@ export class OrderStore {
   actions(id: string) { return this.db.select().from(hvOrderActions).where(eq(hvOrderActions.requestId, id)).orderBy(asc(hvOrderActions.ordinal)).all(); }
   items(actionId: string) { return this.db.select().from(hvOrderItems).where(eq(hvOrderItems.actionId, actionId)).orderBy(asc(hvOrderItems.ordinal)).all(); }
   async allItems(requestId: string) { return (await Promise.all((await this.actions(requestId)).map((action) => this.items(action.id)))).flat(); }
-  async prepare(agentId: string, account: string, key: string, kind: string, input: unknown, actions: PreparedAction[], origin?: MemoryActor) {
+  async prepare(agentId: string, account: string, key: string, kind: string, input: unknown, actions: PreparedAction[], origin?: MemoryActor, validation?: HostPreflight) {
     return this.database.appTransaction(async (db, tx) => {
       const existing = await db.select().from(hvOrderRequests).where(and(eq(hvOrderRequests.agentId, agentId), eq(hvOrderRequests.requestKey, key))).get();
       if (existing) {
@@ -53,17 +55,39 @@ export class OrderStore {
         for (const [index, view] of action.items.entries()) {
           await db.insert(hvOrderItems).values({ id: view.id, actionId, ordinal: index, symbol: view.symbol, cloid: view.cloid, oid: view.exchangeOid, active: 0, view: JSON.stringify(view), updatedAt: now }).run();
           await db.insert(hvOrderEvents).values({ itemId: view.id, source: "intent", time: now, data: JSON.stringify(view) }).run();
+          if (kind === "submit" && validation) await db.insert(hvOrderEvents).values({ itemId: view.id, source: "host_validation", time: now, data: JSON.stringify(validation) }).run();
         }
       }
       return row;
     });
   }
+  /** Audit only a real submit action that can still send; completed replays add no events. */
+  async validation(actionId: string, report: HostPreflight) {
+    await this.database.appTransaction(async (db) => {
+      const action = await db.select({ state: hvOrderActions.state, kind: hvOrderRequests.kind }).from(hvOrderActions)
+        .innerJoin(hvOrderRequests, eq(hvOrderRequests.id, hvOrderActions.requestId)).where(eq(hvOrderActions.id, actionId)).get();
+      if (!action || action.kind !== "submit" || action.state !== "prepared") return;
+      const now = Date.now();
+      for (const item of await db.select({ id: hvOrderItems.id }).from(hvOrderItems).where(eq(hvOrderItems.actionId, actionId)).all()) {
+        await db.insert(hvOrderEvents).values({ itemId: item.id, source: "host_validation", time: now, data: JSON.stringify(report) }).run();
+      }
+    });
+  }
   matches(row: RequestRow, account: string, kind: string, input: unknown) {
     if (row.account !== account || row.kind !== kind || row.input !== canonical(input)) throw new HyperliquidError("This request_id was already used with different arguments or an account assignment.", 409);
   }
-  async begin(action: ActionRow, modelAgentId?: string): Promise<boolean> {
+  async begin(action: ActionRow, modelAgentId?: string, validation?: HostPreflight): Promise<boolean> {
     return this.database.appTransaction(async (db, tx) => {
       if (modelAgentId) await assertAgentExecutable(tx, modelAgentId);
+      if (modelAgentId && validation?.orders.some((order) => !order.reduceOnly)) {
+        const current = await observeHostRisk(modelAgentId, () => tx.get("SELECT trading_enabled,allowed_instruments,max_order_notional,max_total_notional,updated_at FROM hv_risk_settings WHERE agent_id=?", modelAgentId));
+        if (!current.policyRevision || current.policyRevision !== validation.policyRevision) {
+          throw new HostPolicyError({
+            ...validation, status: "unknown", observedAt: Date.now(),
+            checks: [...validation.checks, { code: "policy_changed_before_send", status: "unknown", orderIndexes: validation.orders.filter((order) => !order.reduceOnly).map((order) => order.orderIndex), message: `Host risk policy changed before submission intent. Latest revision: ${current.policyRevision ?? "unavailable"}. Revalidate this request before sending.` }],
+          });
+        }
+      }
       const now = Date.now();
       const rows = await db.update(hvOrderActions).set({ state: "submitting", updatedAt: now })
         .where(and(eq(hvOrderActions.id, action.id), eq(hvOrderActions.state, "prepared"))).returning().all();

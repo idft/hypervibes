@@ -3,6 +3,7 @@ import type { Context } from "@earendil-works/chord";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { ExecutionContextService } from "../../agents/execution-context.js";
 import { TradeAdmissionService, type OrderExecutionHandle } from "./trade-admission.js";
+import { HostPolicyError, preflightFingerprint, type HostPreflight } from "./order-preflight.js";
 import { preparePositionProtection, prepareProtectedEntry, type PositionProtectionInput, type ProtectedEntryInput } from "./trade-planning.js";
 import { verifyProtection } from "./protection.js";
 import { compare, positionSize } from "./order-math.js";
@@ -14,7 +15,7 @@ import { HyperliquidError } from "../errors.js";
 import { assertStringAmounts, exchangeOid, instruments, instrument, isPerpetual, liveView, newView, prepareSubmit } from "./order-prepare.js";
 import { OrderStore, active, type PreparedAction, type PreparedPayload, type RequestRow } from "./order-store.js";
 import { reconciledView, responseViews, unknownViews } from "./order-outcomes.js";
-import type { CancelAllInput, CancelInput, GetResult, ListInput, ListResult, OperationResult, OrderView, SubmitInput } from "./order-contracts.js";
+import type { CancelAllInput, CancelInput, GetResult, ListInput, ListResult, OperationResult, OrderInput, OrderView, SubmitInput } from "./order-contracts.js";
 
 export type TradingAuthority = { account: string; privateKey: string; vaultAddress?: `0x${string}`; builder: { b: `0x${string}`; f: number } };
 export type OrderBindings = {
@@ -47,13 +48,78 @@ export class OrderService {
     await this.account(userId, agentId);
     if (!this.admission) throw new HyperliquidError("Trade planning is not initialized", 503);
     this.admission.planning(agentId, handle);
-    return prepareProtectedEntry(this.info, input, this.signal(cancellation));
+    const draft = await prepareProtectedEntry(this.info, input, this.signal(cancellation));
+    const hostPreflight = await this.preflight(userId, agentId, { orders: draft.orders }, handle, cancellation);
+    return { ...draft, hostPreflight };
+  }
+  /** Advisory only: no signing authority, request, reservation, or generated order IDs. */
+  preflight(userId: string, agentId: string, input: { orders: OrderInput[] }, handle: OrderExecutionHandle | undefined, cancellation?: AbortSignal): Promise<HostPreflight> {
+    assertStringAmounts(input);
+    if (!Array.isArray(input.orders) || input.orders.length < 1 || input.orders.length > 20) throw new HyperliquidError("Preflight 1–20 entry orders per request.");
+    const orders = structuredClone(input.orders);
+    return this.trackAgent(agentId, async () => {
+      const account = await this.account(userId, agentId, true);
+      const admission = this.admission;
+      if (!admission) throw new HyperliquidError("Trade planning is not initialized", 503);
+      admission.planning(agentId, handle);
+      const signal = this.signal(cancellation), requestedAt = Date.now();
+      if (!account) {
+        const report = this.withoutEmptyExemption(await admission.preflight(agentId, this.info, "", signal, [], handle));
+        report.status = "unknown";
+        report.checks.push({ code: "assigned_account_unavailable", status: "unknown", orderIndexes: orders.map((_, index) => index), message: "This Agent has no valid assigned trading account. Account-dependent preflight checks are unavailable." });
+        report.sources.push({ source: "assigned_trading_account", requestedAt, observedAt: null, fresh: false, venueTimestamp: null });
+        report.warning = "Preflight is unknown because the assigned trading account is unavailable. No order was sent.";
+        return this.withOrders(report, orders);
+      }
+      let actions: PreparedAction[];
+      try {
+        actions = await prepareSubmit(this.info, "", orders, undefined, signal, { readOnly: true });
+      } catch (error) {
+        const report = this.withoutEmptyExemption(await admission.preflight(agentId, this.info, account, signal, [], handle));
+        const status = error instanceof HyperliquidError && error.status < 500 && !signal.aborted ? "blocked" : "unknown";
+        const message = error instanceof Error ? error.message : "Order normalization evidence unavailable";
+        report.status = status === "blocked" || report.status === "blocked" ? "blocked" : "unknown";
+        report.checks.push({ code: status === "blocked" ? "normalization_invalid" : "normalization_unavailable", status, orderIndexes: orders.map((_, index) => index), message });
+        report.sources.push({ source: "order_normalization", requestedAt, observedAt: null, fresh: false, venueTimestamp: null });
+        report.limitations.push("Order normalization failed. No normalized exposure assessment is available for these orders.");
+        report.warning = "Preflight did not pass. Do not submit this draft without resolving the failed or unavailable checks. No order was sent.";
+        return this.withOrders(report, orders);
+      }
+      const report = await admission.preflight(agentId, this.info, account, signal, actions, handle);
+      report.checks.push({ code: "normalization", status: "pass", orderIndexes: orders.map((_, index) => index), message: "Orders use the submit path's exact venue normalization without generated order IDs or signing authority." });
+      report.sources.push({ source: "order_normalization", requestedAt, observedAt: Date.now(), fresh: true, venueTimestamp: null });
+      return this.withOrders(report, orders);
+    });
+  }
+  private withoutEmptyExemption(report: HostPreflight): HostPreflight {
+    return {
+      ...report,
+      checks: report.checks.filter((check) => check.code !== "reduce_only_exempt"),
+      limitations: report.limitations.filter((limitation) => limitation !== "Aggregate exposure was not evaluated because this plan contains no opening entries."),
+    };
+  }
+  private withOrders(report: HostPreflight, orders: OrderInput[], orderOffset = 0): HostPreflight {
+    return {
+      ...report, planFingerprint: preflightFingerprint(orders), normalizedOrders: structuredClone(orders),
+      orders: report.orders.map((order) => ({ ...order, orderIndex: order.orderIndex + orderOffset })),
+      checks: report.checks.map((check) => ({ ...check, orderIndexes: check.orderIndexes.map((index) => index + orderOffset) })),
+    };
+  }
+  private async validateOrders(agentId: string, account: string, signal: AbortSignal, actions: PreparedAction[], handle: OrderExecutionHandle | undefined, orders: OrderInput[], orderOffset = 0): Promise<HostPreflight | undefined> {
+    if (!this.admission) return undefined;
+    try { return this.withOrders(await this.admission.validate(agentId, this.info, account, signal, actions, handle), orders, orderOffset); }
+    catch (error) {
+      if (error instanceof HostPolicyError) throw new HostPolicyError(this.withOrders(error.report, orders, orderOffset));
+      throw error;
+    }
   }
   async planProtection(userId: string, agentId: string, input: PositionProtectionInput, handle: OrderExecutionHandle | undefined, cancellation?: AbortSignal) {
     const account = await this.account(userId, agentId);
     if (!this.admission) throw new HyperliquidError("Trade planning is not initialized", 503);
     this.admission.planning(agentId, handle);
-    return preparePositionProtection(this.info, input, account, this.signal(cancellation));
+    const draft = await preparePositionProtection(this.info, input, account, this.signal(cancellation));
+    const hostPreflight = await this.preflight(userId, agentId, { orders: draft.orders }, handle, cancellation);
+    return { ...draft, hostPreflight };
   }
   async protection(userId: string, agentId: string, cancellation?: AbortSignal) {
     const account = await this.account(userId, agentId), signal = this.signal(cancellation);
@@ -117,11 +183,16 @@ export class OrderService {
     void task.finally(() => { if (this.locks.get(key) === task) this.locks.delete(key); }).catch(() => {});
     return task;
   }
-  private async account(userId: string, agentId: string) {
+  private account(userId: string, agentId: string): Promise<string>;
+  private account(userId: string, agentId: string, allowMissing: true): Promise<string | null>;
+  private async account(userId: string, agentId: string, allowMissing = false) {
     this.admit();
     if (this.stoppedAgents.has(agentId)) throw new HyperliquidError("Agent is being deleted", 409);
     const address = await this.bindings.account(userId, agentId);
-    if (!address || !/^0x[0-9a-fA-F]{40}$/.test(address)) throw new HyperliquidError("This Agent has no valid assigned trading account.", 409);
+    if (!address || !/^0x[0-9a-fA-F]{40}$/.test(address)) {
+      if (allowMissing) return null;
+      throw new HyperliquidError("This Agent has no valid assigned trading account.", 409);
+    }
     return address.toLowerCase();
   }
   private requestKey(key: string) { if (typeof key !== "string" || !/^[a-zA-Z0-9_-]{1,120}$/.test(key)) throw new HyperliquidError("Use a stable request_id of 1–120 letters, digits, underscores or hyphens."); }
@@ -227,16 +298,16 @@ export class OrderService {
         if (operator) await this.lock(existing.id, () => this.reconcile(existing, signal));
       }
       else {
-        if (kind === "submit" && (input as SubmitInput).orders.some((order) => !order.reduce_only && ["limit", "market"].includes(order.order_type)) && await this.store.hasUncertain(account)) {
+        if (kind === "submit" && !this.admission && (input as SubmitInput).orders.some((order) => !order.reduce_only && ["limit", "market"].includes(order.order_type)) && await this.store.hasUncertain(account)) {
           throw new HyperliquidError("An earlier command has an unknown outcome on this account. Reconcile it before adding exposure; do not retry with a new request_id.", 409);
         }
         authority = await this.bindings.authority(userId, agentId, signal, submission);
         if (authority.account !== account) throw new HyperliquidError("Account assignment changed", 409);
         const prepared = await prepare(authority, signal);
-        if (kind === "submit" && this.admission) await this.admission.validate(agentId, this.info, account, signal, prepared, execution);
+        const validation = kind === "submit" ? await this.validateOrders(agentId, account, signal, prepared, execution, (input as SubmitInput).orders) : undefined;
         const capability = kind === "submit" ? "submit_orders" : kind === "cancel" ? "cancel_orders" : "cancel_all_orders";
         const origin = operator ? undefined : this.admission?.origin(agentId, execution, capability);
-        request = await this.store.prepare(agentId, account, key, kind, input, prepared, origin);
+        request = await this.store.prepare(agentId, account, key, kind, input, prepared, origin, validation);
       }
       // The same request lock is also used by background reconciliation.
       const captured = request;
@@ -254,14 +325,27 @@ export class OrderService {
           if (!operator) await assertAgentExecutable(this.database, agentId);
           authority ??= await this.bindings.authority(userId, agentId, signal, submission);
           if (authority.account !== captured.account) throw new HyperliquidError("Account assignment changed", 409);
+          let validation: HostPreflight | undefined;
           if (kind === "submit" && this.admission) {
-            if (views.some((view) => !view.reduceOnly) && await this.store.hasUncertain(account)) throw new HyperliquidError("An earlier command has an unknown outcome on this account. Reconcile it before adding exposure.", 409);
-            await this.admission.validate(agentId, this.info, account, signal, [{ payload: JSON.parse(action.payload) as PreparedPayload, items: views }], execution);
+            const orders = (JSON.parse(captured.input) as SubmitInput).orders;
+            try {
+              validation = await this.validateOrders(agentId, account, signal, [{ payload: JSON.parse(action.payload) as PreparedPayload, items: views }], execution, orders, action.ordinal);
+              if (validation) await this.store.validation(action.id, validation);
+            } catch (error) {
+              if (error instanceof HostPolicyError) await this.store.validation(action.id, error.report);
+              throw error;
+            }
           }
           if (operator && submission && views.some((view) => !view.reduceOnly)) throw new HyperliquidError("Operator exits must be reduce-only", 403);
           if (!operator) await assertAgentExecutable(this.database, agentId);
-          if (!(await this.store.begin(action, operator ? undefined : agentId))) continue;
           const payload = JSON.parse(action.payload) as PreparedPayload;
+          if (payload.kind === "submit" && !payload.builder) throw new HyperliquidError("Prepared submission has no builder authority", 503);
+          try {
+            if (!(await this.store.begin(action, operator ? undefined : agentId, validation))) continue;
+          } catch (error) {
+            if (error instanceof HostPolicyError) await this.store.validation(action.id, error.report);
+            throw error;
+          }
           let response: unknown;
           let uncertain = false;
           try {
