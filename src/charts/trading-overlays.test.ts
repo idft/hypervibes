@@ -19,9 +19,10 @@ describe("read-only trading overlays", () => {
       expect(() => chartFillRange(data)).toThrow("Invalid trade history");
     }
   });
-  it("puts every fill on its candle at its fill price, sorted and without inventing missing candles", () => {
+  it("puts buys below candle lows and sells above candle highs, sorted and without inventing missing candles", () => {
     const markers = tradeMarkers([fill("sell", 7_200_001, "Sell", "101"), fill("buy2", 3_600_999), fill("buy1", 3_600_001), fill("gap", 10_800_001), fill("before", 1), fill("invalid", 3_600_001, "Buy", "Infinity")], [candle(3600), candle(7200), candle(14400)], 3600);
-    expect(markers.map((marker) => [marker.id, marker.time, marker.shape, marker.price])).toEqual([["buy1", 3600, "arrowUp", 100], ["buy2", 3600, "arrowUp", 100], ["sell", 7200, "arrowDown", 101]]);
+    expect(markers.map((marker) => [marker.id, marker.time, marker.shape, marker.position])).toEqual([["buy1", 3600, "arrowUp", "belowBar"], ["buy2", 3600, "arrowUp", "belowBar"], ["sell", 7200, "arrowDown", "aboveBar"]]);
+    for (const marker of markers) expect(marker).not.toHaveProperty("price");
   });
   it("preserves signed positions, sizes and P&L; isolates symbols and freshness by section", () => {
     const snapshot = account();

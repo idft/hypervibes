@@ -17,7 +17,7 @@ export function tradeMarkers(fills: ChartFill[], candles: ChartCandle[], step: n
     const time = Math.floor(fill.time / 1000 / step) * step, price = displayPrice(fill.price);
     if (!bars.has(time) || price === null) return [];
     const buy = fill.side === "Buy";
-    return [{ id: fill.id, time: time as UTCTimestamp, price, position: buy ? "atPriceBottom" : "atPriceTop", shape: buy ? "arrowUp" : "arrowDown", color: buy ? buyColor : sellColor }];
+    return [{ id: fill.id, time: time as UTCTimestamp, position: buy ? "belowBar" : "aboveBar", shape: buy ? "arrowUp" : "arrowDown", color: buy ? buyColor : sellColor }];
   }).sort((a, b) => a.time - b.time || String(a.id).localeCompare(String(b.id)));
 }
 

@@ -371,6 +371,23 @@ describe("Agent dashboard", () => {
     expect([...container.querySelectorAll("tbody img")].map((image) => image.getAttribute("src"))).toEqual(["/currency/BTC.svg", "/currency/ETH.svg"]);
     expect(container.textContent).toContain("@107");
   });
+  it("links each open position symbol and logo to its instrument chart", async () => {
+    await act(async () => source().send({ ...initial, positions: [
+      { coin: "BTC", size: "1", entryPrice: "100", unrealizedPnl: "0", liquidationPrice: null, leverage: 1 },
+      { coin: "ETH", size: "-1", entryPrice: "100", unrealizedPnl: "0", liquidationPrice: null, leverage: 1 },
+    ] }));
+    const section = [...container.querySelectorAll("section")].find((section) => section.querySelector("h3")?.textContent === "Positions")!;
+    for (const coin of ["BTC", "ETH"]) {
+      const link = section.querySelector<HTMLAnchorElement>(`a[aria-label="View ${coin} chart"]`)!;
+      const url = new URL(link.href);
+      expect(url.pathname).toBe("/agents/fixture/chart");
+      expect(url.searchParams.get("coin")).toBe(coin);
+      expect(link.textContent).toBe(coin);
+      expect(link.classList.contains("cursor-pointer")).toBe(true);
+      expect(link.closest("td")?.cellIndex).toBe(0);
+      expect(link.querySelector("img")?.getAttribute("src")).toBe(`/currency/${coin}.svg`);
+    }
+  });
   it("links each open order symbol and logo to its instrument chart", async () => {
     await act(async () => source().send({ ...initial, orders: [
       { id: 1, coin: "ETH", side: "Buy", size: "1", price: "100", type: "Limit" },
