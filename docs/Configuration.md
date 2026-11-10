@@ -77,8 +77,15 @@ for a starting point.
 
 ## Access from another device
 
-Prefer HTTPS through a reverse proxy and set `APP_ORIGIN` to the exact browser URL.
-For private LAN HTTP, use settings like these in `.env`, replacing the IP address:
+[Tailscale Serve](Installation.md#remote-access-with-tailscale-preferred) is the
+preferred method. It provides private HTTPS with automatic certificates. Set
+`APP_ORIGIN` to its exact HTTPS address, keep `APP_HOST=127.0.0.1` for a native
+installation, and leave `APP_ALLOW_INSECURE_HTTP=false`. For containers, keep the
+app bound to `0.0.0.0` inside the container and publish only to host loopback.
+Use Serve, not public Funnel access.
+
+If you choose private LAN HTTP instead, use settings like these in `.env`,
+replacing the IP address:
 
 ```dotenv
 APP_HOST=0.0.0.0

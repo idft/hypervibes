@@ -22,17 +22,8 @@ database. Keep existing encryption keys when upgrading.
 To install it once instead, run `npm install -g hypervibes` and start it
 with `hypervibes`.
 
-For another device, prefer HTTPS and set `APP_ORIGIN` to its exact browser URL.
-Private LAN HTTP requires these optional `.env` settings (replace the IP):
-
-```dotenv
-APP_HOST=0.0.0.0
-APP_ORIGIN=http://10.16.20.111:3003
-APP_ALLOW_INSECURE_HTTP=true
-```
-
-Use that exact URL. HTTP exposes sessions and data to the network; use it only
-on a trusted private network. Some browser wallets require HTTPS.
+For access from a phone or another computer, use
+[Tailscale private HTTPS](#remote-access-with-tailscale-preferred).
 
 Continue with [Quick start](QuickStart.md) after opening the app.
 
@@ -60,9 +51,10 @@ docker compose up -d
 ```
 
 Open [http://localhost:3003](http://localhost:3003). The example exposes only the host loopback address.
-For remote access, use a private connection or an HTTPS reverse proxy and set
-`APP_ORIGIN` to the exact browser URL. The app listens on `0.0.0.0` inside the
-container; this does not require exposing the host port publicly.
+For remote access, use [Tailscale Serve](#remote-access-with-tailscale-preferred)
+on the host and set `APP_ORIGIN` in the container environment. Keep the published
+host port bound to loopback. The app must still listen on `0.0.0.0` inside the
+container; this does not expose the host port publicly.
 
 The named volume holds both the SQLite database and generated secrets:
 
@@ -79,6 +71,50 @@ example allows 31 minutes before the container runtime forces termination.
 
 To upgrade, back up the volume, update the image version in `compose.yaml`, and
 run `docker compose pull && docker compose up -d`.
+
+## Remote access with Tailscale (preferred)
+
+Tailscale Serve provides private HTTPS access from your phone or another computer,
+with automatic certificates. This also meets the HTTPS requirement of browser
+wallets. No public ports, custom domain, or separate reverse proxy are needed.
+
+1. [Install Tailscale](https://tailscale.com/download) on the HyperVibes host
+   and each device you will use, including your phone. Connect them to the same
+   tailnet. On a headless Linux host, run `sudo tailscale up` and follow its
+   sign-in link.
+2. On the host, enable the private HTTPS proxy:
+
+   ```sh
+   sudo tailscale serve --bg --https=443 http://127.0.0.1:3003
+   ```
+
+   Follow the approval link if prompted. Enable MagicDNS and HTTPS certificates
+   in the tailnet settings if required. **Use Serve, not Funnel:** Funnel allows
+   access from the public internet. Certificate issuance makes the host's
+   `*.ts.net` name publicly visible in certificate-transparency logs, but does
+   not make the app public.
+3. Copy the HTTPS address printed by Serve. Set these HyperVibes environment
+   variables, replacing the example with that exact address:
+
+   ```dotenv
+   APP_HOST=127.0.0.1
+   APP_ORIGIN=https://your-host.your-tailnet.ts.net
+   APP_ALLOW_INSECURE_HTTP=false
+   ```
+
+   Use the app's `.env` file or service environment. For containers, keep
+   `APP_HOST=0.0.0.0` inside the container and publish port `3003` only on host
+   loopback, as in the example Compose file.
+4. Restart HyperVibes (recreate the container if its environment changed).
+   Connect Tailscale on your phone or computer and open the exact HTTPS address.
+   Check that the login page and wallet connection work.
+
+Access follows your tailnet's access rules. Do not forward public ports or enable
+Funnel. `tailscale serve status` shows the proxy configuration; `--bg` keeps it
+configured across host restarts while Tailscale is running. Keep the host's
+Tailscale service enabled and its device authorization valid.
+
+On Android, Tailscale normally replaces any other active VPN connection.
 
 ## Desktop app
 

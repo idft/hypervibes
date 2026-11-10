@@ -29,6 +29,23 @@ Alternatively, the [installation guide](https://hypervibes.ai/docs/installation)
 
 The default bind address is `127.0.0.1` and the default port is `3003`. Keep the app private. Never bind it to the public internet as a shortcut.
 
+### Tailscale Serve (preferred)
+
+When helping with installation or access from another device, ask: "Would you like to set up private HTTPS access with Tailscale?" Explain that Tailscale must be connected on both the host and client devices, including phones. Obtain agreement before installing software or changing networking. If the user declines, keep local access or discuss another private connection.
+
+If the user agrees, guide them through these steps:
+
+1. Check the host OS, installation method, app port, existing service configuration, and whether Tailscale is already connected. Preserve app data, secrets, and unrelated networking.
+2. Install Tailscale using its official instructions. Connect the host and client devices to the user's existing tailnet, or help them create one. On headless Linux, use `sudo tailscale up` and let the user complete the sign-in link. Never ask for passwords or reusable auth keys in chat.
+3. Use Tailscale Serve, NOT Funnel. Funnel exposes the app to the public internet. For the default app port on Linux, run `sudo tailscale serve --bg --https=443 http://127.0.0.1:3003`. Follow any Serve approval link; enable MagicDNS and HTTPS certificates if required. Explain that certificate-transparency logs reveal the hostname, but the app remains private.
+4. Read the actual HTTPS address from Serve. Set `APP_ORIGIN` to that exact origin without a path. For a native installation, set `APP_HOST=127.0.0.1` and `APP_ALLOW_INSECURE_HTTP=false`. For containers, keep `APP_HOST=0.0.0.0` inside the container but publish port 3003 only on host loopback; run Serve on the host. Existing environment variables override `.env` values.
+5. Warn that restarting briefly interrupts access and the old LAN URL will stop working after a native app moves to loopback. Restart HyperVibes, or recreate its container when changing the container environment. Keep the Tailscale service enabled for host restarts.
+6. Verify `tailscale serve status`, the loopback-only host app listener, the HTTPS certificate, and the login page. Confirm no Funnel configuration is enabled. Have the user test the wallet flow on their connected device; do not claim that flow passed without testing it.
+
+Access follows the tailnet's access rules. Do not open public ports or configure router forwarding. On Android, Tailscale normally replaces another active VPN. Keep the host's Tailscale device authorization valid for unattended access. See the [Tailscale setup guide](https://hypervibes.ai/docs/installation#remote-access-with-tailscale-preferred).
+
+### Other private connections
+
 For SSH access, leave the app at its defaults and run this on the user's computer, replacing the SSH destination:
 
 ```sh
@@ -37,7 +54,7 @@ ssh -N -L 3003:127.0.0.1:3003 user@remote-host
 
 While that connection stays open, browse to http://localhost:3003 on the user's computer. If local port 3003 is in use, use another local port and configure `APP_ORIGIN` on the server to the exact browser origin, for example `http://localhost:3004`; restart the app. The SSH tunnel encrypts traffic between the computers.
 
-For access without SSH forwarding, an HTTPS reverse proxy on a private network, such as Tailscale, is another option. Set `APP_ORIGIN` to the exact HTTPS origin used by the browser and restart the app. Keep the app bound to loopback when the proxy runs on the same host. Configure access controls and TLS for the chosen proxy; do not assume a Tailscale address alone provides HTTPS. Cloudflare Tunnel is another possible HTTPS proxy, but it can make a service internet-reachable: use explicit access controls, obtain the user's approval, and avoid public exposure. Follow the provider's current documentation for either setup.
+A different HTTPS reverse proxy on a private network is another option. Set `APP_ORIGIN` to the exact HTTPS origin used by the browser and restart the app. Keep the app bound to loopback when the proxy runs on the same host. Configure access controls and TLS for the chosen proxy; a Tailscale address alone does not provide HTTPS without Serve or another TLS proxy. Cloudflare Tunnel is another possible HTTPS proxy, but it can make a service internet-reachable: use explicit access controls, obtain the user's approval, and avoid public exposure. Follow the provider's current documentation for either setup.
 
 If the user explicitly chooses private LAN HTTP instead, the [configuration guide](https://hypervibes.ai/docs/configuration) explains `APP_HOST`, `APP_ORIGIN`, and `APP_ALLOW_INSECURE_HTTP`. HTTP exposes sessions and data to the network, and some browser wallets require HTTPS.
 

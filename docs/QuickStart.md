@@ -8,7 +8,7 @@ slug: /quick-start
 
 Install Node.js 22.23.3 or newer, then run `npx hypervibes` and open
 [http://localhost:3003](http://localhost:3003). See [Installation](Installation.md) for other ways to run,
-requirements, and private LAN setup.
+requirements, and preferred remote access with Tailscale.
 
 ## Set up your account
 
