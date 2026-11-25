@@ -2,7 +2,7 @@ import type { NotificationService } from "../notifications/notification-service.
 import type { SqliteExecutor } from "@earendil-works/pi-durable/storage/sqlite";
 import { BACKGROUND_CONTEXT as context, withAbortSignal } from "@earendil-works/chord/context";
 import { getSupportedThinkingLevels, type Models } from "@earendil-works/pi-ai/models";
-import { ConversationBusy, defineDoc, defineDocFamily, InboxDoc, LiveDoc, type AgentChange, type Conversation, type ConversationId, type Cursor, type EntryRecord, type Extension, type Harness, type ModelRef } from "@earendil-works/pi-durable";
+import { ConversationBusy, defineDoc, defineDocFamily, InboxDoc, LiveDoc, type AgentChange, type Conversation, type ConversationId, type TaskId, type Cursor, type EntryRecord, type Extension, type Harness, type ModelRef } from "@earendil-works/pi-durable";
 import { and, asc, count, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { agentExecutable, assertAgentExecutable } from "./agent-enablement.js";
@@ -32,11 +32,13 @@ import { inspectRun, listRuns } from "./run-inspection.js";
 import { assertActiveActor, type MemoryActor } from "../memory/operations.js";
 import { assignment, defaultMainInstructions, mainToolNames, nextCandleRun, normalizeDelegationTools, subagentInput, type AssignmentSettings } from "./subagent-input.js";
 import { timeGuidanceExtension } from "./time-guidance.js";
+import { BackgroundTaskService } from "./background-task-service.js";
 
 interface Binding extends SubagentExtension { harness: Harness; main: Conversation; hyperliquid: Extension; capabilities: readonly Extension[]; orchestratorInsights: Extension; userId: string }
 export interface SubagentHost { owned(userId: string, id: string): Promise<AgentRow>; models(userId: string): Promise<Models>; changed(id: string): void; signal(id: string): AbortSignal; recoverParkedMain?(agentId: string): Promise<void> }
+export type BackgroundRunSummary = Pick<SubagentRun, "id" | "agentId" | "subagentId" | "status" | "phase" | "childLabel" | "instrument" | "result">;
 /** Full run detail: snapshotted configuration plus the complete transcript. */
-export interface RunDetail { definition: SubagentRow; run: SubagentRun; entries: EntryRecord[]; prior: EntryRecord[]; tools?: ToolActivity[]; context?: RunContext; warnings?: ExecutionWarning[]; publications?: { ref: string; kind: string; summary: string }[]; discussion?: RunDiscussion; discussionUnavailable?: string }
+export interface RunDetail { definition: SubagentRow; run: SubagentRun; entries: EntryRecord[]; prior: EntryRecord[]; tools?: ToolActivity[]; context?: RunContext; warnings?: ExecutionWarning[]; publications?: { ref: string; kind: string; summary: string }[]; discussion?: RunDiscussion; discussionUnavailable?: string; children?: { run: BackgroundRunSummary; publicationCount: number }[]; parent?: { id: string; label: string } }
 const active = ["queued", "running"] as const;
 const parkedRunReason = "Automatic recovery stopped after repeated interruptions. Existing exchange orders were not cancelled. Inspect account/order state before starting a new assignment.";
 /** A public, durable cancellation intent. Never clear it before all work drains. */
@@ -78,6 +80,9 @@ export const NotificationToolsUpgradeDoc = defineDoc<{ applied: boolean }>({
 
 /** Definitions and run intents belong to the app; Durable owns execution and reporting. */
 export class SubagentService {
+  readonly background: BackgroundTaskService;
+  private readonly slotListeners = new Map<string, Set<() => void>>();
+  private slotsChanged(agentId: string) { for (const listener of this.slotListeners.get(agentId) ?? []) listener(); }
   private readonly bindings = new Map<string, Binding>();
   private readonly stoppedAgents = new Set<string>();
   private readonly pending = new Map<string, Promise<void>>();
@@ -104,7 +109,16 @@ export class SubagentService {
     for (const listener of this.historyListeners.get(id) ?? []) listener();
     this.dashboardChanged(agentId);
   }
-  constructor(private readonly db: ApplicationDatabase, private readonly database: SharedDatabase, private readonly providers: ProviderService, private readonly host: SubagentHost, private readonly execution: ExecutionContextService, private readonly notifications: NotificationService, private readonly injectedModels = false, private readonly log?: FastifyBaseLogger) {}
+  constructor(private readonly db: ApplicationDatabase, private readonly database: SharedDatabase, private readonly providers: ProviderService, private readonly host: SubagentHost, private readonly execution: ExecutionContextService, private readonly notifications: NotificationService, private readonly injectedModels = false, private readonly log?: FastifyBaseLogger) {
+    this.background = new BackgroundTaskService(db, database, execution, {
+      execute: (agentId, action, signal) => this.execute(agentId, action, signal),
+      internalRun: (agentId, id) => this.internalRun(agentId, id),
+      dispatch: (run) => this.dispatch(this.binding(run.agentId), run),
+      dispatchDeferred: (run, error) => this.log?.warn({ err: error, agentId: run.agentId, subagentId: run.subagentId, runId: run.id, parentRunId: run.parentRunId }, "Background task admitted; dispatch deferred to scheduler"),
+      stop: (agentId, id) => this.stopRun(agentId, id),
+      changed: (agentId, id) => this.historyChanged(agentId, id),
+    });
+  }
   extension(agentId: string, hyperliquid: Extension, capabilities: readonly Extension[]) { return createSubagentExtension(this, agentId, hyperliquid, capabilities, this.execution); }
   async bind(agent: AgentRow, harness: Harness, main: Conversation, hyperliquid: Extension, execution: SubagentExtension, capabilities: readonly Extension[], orchestratorInsights: Extension) {
     const resolved = await main.agent(context);
@@ -162,9 +176,21 @@ export class SubagentService {
     // resumes. abortTask only marks while paused; unlike conversation.abort it
     // does not enable scheduling. The runner then records/reports the timeout.
     const interrupted = await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agent.id), inArray(hvSubagentRuns.status, active))).all();
-    const expiredChildren = new Set(interrupted.filter((run) => run.conversationId !== null && Date.now() >= run.createdAt + run.config.timeoutSeconds * 1000).map((run) => run.conversationId));
-    if (expiredChildren.size) for (const task of (await harness.inspect(context)).tasks) {
-      if (expiredChildren.has(task.record.conversationId)) await harness.abortTask(task.record.id, context);
+    // An active settled phase is a committed cancellation intent. Recover it
+    // before resume: a crash may precede Durable's separate abort commit.
+    const stoppingParents = new Set(interrupted.filter((run) => run.phase === "settled" && run.parentRunId === null).map((run) => run.id));
+    const stopping = interrupted.filter((run) => run.phase === "settled" || (run.parentRunId !== null && stoppingParents.has(run.parentRunId)));
+    if (stopping.length) {
+      await this.db.update(hvSubagentRuns).set({ phase: "settled" }).where(inArray(hvSubagentRuns.id, stopping.map((run) => run.id))).run();
+      for (const run of stopping) {
+        const taskId = run.taskId ?? await main.commit(async (tx) => (await tx.doc(RunReceipt, main.id, run.id, null)).taskId, context);
+        if (taskId !== null) await harness.abortTask(taskId as RunnerId, context);
+      }
+    }
+    const stoppedConversations = new Set(stopping.map((run) => run.conversationId).filter((id) => id !== null));
+    const expiredChildren = new Set(interrupted.filter((run) => run.conversationId !== null && Date.now() >= (run.deadlineAt ?? run.createdAt + run.config.timeoutSeconds * 1000)).map((run) => run.conversationId));
+    if (expiredChildren.size || stoppedConversations.size) for (const task of (await harness.inspect(context)).tasks) {
+      if (expiredChildren.has(task.record.conversationId) || stoppedConversations.has(task.record.conversationId)) await harness.abortTask(task.record.id, context);
     }
     this.bindings.set(agent.id, binding);
   }
@@ -194,7 +220,7 @@ export class SubagentService {
   /** Only claim cancellation after the harness has confirmed its ownership tree is idle. */
   async cancelOutstanding(agentId: string) {
     const now = Date.now();
-    const cancelled = await this.db.update(hvSubagentRuns).set({ status: "cancelled", result: "Agent disabled. Existing exchange orders and positions were not changed.", finishedAt: now, reportedAt: now }).where(and(eq(hvSubagentRuns.agentId, agentId), inArray(hvSubagentRuns.status, active))).returning({ id: hvSubagentRuns.subagentId }).all();
+    const cancelled = await this.db.update(hvSubagentRuns).set({ status: "cancelled", phase: "settled", result: "Agent disabled. Existing exchange orders and positions were not changed.", finishedAt: now, reportedAt: now }).where(and(eq(hvSubagentRuns.agentId, agentId), inArray(hvSubagentRuns.status, active))).returning({ id: hvSubagentRuns.subagentId }).all();
     for (const id of new Set(cancelled.map((row) => row.id))) this.historyChanged(agentId, id);
   }
   async execute<T>(id: string, action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -241,9 +267,9 @@ export class SubagentService {
       const summaries = [];
       for (const definition of definitions) {
         const { id, status, createdAt, result } = hvSubagentRuns;
-        const runs = await db.select({ id, status, createdAt, result: sql<string>`substr(${result}, 1, 240)` }).from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.subagentId, definition.id))).orderBy(desc(createdAt), desc(id)).limit(1).all();
+        const runs = await db.select({ id, status, createdAt, result: sql<string>`substr(${result}, 1, 240)` }).from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.subagentId, definition.id), isNull(hvSubagentRuns.parentRunId))).orderBy(desc(createdAt), desc(id)).limit(1).all();
         if (runs[0]?.status === "running" || runs[0]?.status === "queued") {
-          const previous = await db.select({ id, status, createdAt, result: sql<string>`substr(${result}, 1, 240)` }).from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.subagentId, definition.id), sql`${status} not in ('running', 'queued')`)).orderBy(desc(createdAt), desc(id)).limit(1).all();
+          const previous = await db.select({ id, status, createdAt, result: sql<string>`substr(${result}, 1, 240)` }).from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.subagentId, definition.id), isNull(hvSubagentRuns.parentRunId), sql`${status} not in ('running', 'queued')`)).orderBy(desc(createdAt), desc(id)).limit(1).all();
           runs.push(...previous);
         }
         summaries.push({ ...definition, runs });
@@ -254,7 +280,7 @@ export class SubagentService {
   async detail(userId: string, agentId: string, id: string) {
     await this.host.owned(userId, agentId);
     const definition = await this.definition(agentId, id);
-    const filter = and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.subagentId, id));
+    const filter = and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.subagentId, id), isNull(hvSubagentRuns.parentRunId));
     const { runs, pagination } = await this.database.appTransaction(async (db) => {
       const total = (await db.select({ total: count() }).from(hvSubagentRuns).where(filter).get())!.total;
       const runs = await db.select().from(hvSubagentRuns).where(filter).orderBy(desc(hvSubagentRuns.createdAt), desc(hvSubagentRuns.id)).limit(runHistoryPageSize).all();
@@ -266,14 +292,14 @@ export class SubagentService {
     if (!Number.isSafeInteger(page) || page < 1) throw new AgentError("Invalid history page");
     await this.host.owned(userId, agentId);
     const definition = await this.definition(agentId, id);
-    const filter = and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.subagentId, id));
+    const filter = and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.subagentId, id), isNull(hvSubagentRuns.parentRunId));
     return this.database.appTransaction(async (db) => {
       const total = (await db.select({ total: count() }).from(hvSubagentRuns).where(filter).get())!.total;
       const pagination = runPagination(total, page);
       // Only prompt previews are streamed; full prompts/results/configuration
       // belong on run details. Keep 50 valid, large assignments below the SSE cap.
-      const { id: runId, subagentId, source, task, status, createdAt } = hvSubagentRuns;
-      const runs = await db.select({ id: runId, subagentId, source, task: sql<string>`substr(${task}, 1, 512)`, status, createdAt }).from(hvSubagentRuns).where(filter).orderBy(desc(createdAt), desc(runId)).limit(runHistoryPageSize).offset((pagination.page - 1) * runHistoryPageSize).all();
+      const { id: runId, subagentId, source, task, status, createdAt, parentRunId, childLabel, instrument, phase, deadlineAt, deliveredAt } = hvSubagentRuns;
+      const runs = await db.select({ id: runId, subagentId, source, task: sql<string>`substr(${task}, 1, 512)`, status, createdAt, parentRunId, childLabel, instrument, phase, deadlineAt, deliveredAt }).from(hvSubagentRuns).where(filter).orderBy(desc(createdAt), desc(runId)).limit(runHistoryPageSize).offset((pagination.page - 1) * runHistoryPageSize).all();
       return { runs, pagination, schedulerError: this.schedulerError, schedule: { nextRunAt: definition.enabled && !definition.archived ? definition.nextRunAt : null, updatedAt: definition.updatedAt } };
     });
   }
@@ -341,6 +367,7 @@ export class SubagentService {
     const run = await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.id, runId), eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.subagentId, id))).get();
     if (!run) throw new AgentError("Assignment not found", 404);
     const entries: EntryRecord[] = [], prior: EntryRecord[] = [];
+    const laterRuns = run.conversationId === null ? [] : await this.db.select({ id: hvSubagentRuns.id }).from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.conversationId, run.conversationId), sql`(${hvSubagentRuns.createdAt}, ${hvSubagentRuns.id}) > (${run.createdAt}, ${run.id})`)).all();
     if (run.conversationId !== null) {
       const child = await this.binding(agentId).harness.conversation(run.conversationId as ConversationId, context);
       if (!child) throw new AgentError("Assignment conversation is unavailable", 503);
@@ -349,15 +376,19 @@ export class SubagentService {
       await child.commit(async (tx) => {
         const submission = await tx.submissionByRequest(child.id, `assignment:${run.id}`);
         if (submission?.entry === undefined) return;
+        let nextAssignment = Infinity;
+        for (const later of laterRuns) {
+          const next = await tx.submissionByRequest(child.id, `assignment:${later.id}`);
+          if (next?.entry !== undefined) nextAssignment = Math.min(nextAssignment, next.entry);
+        }
         let cursor: Cursor | undefined;
         let ended = false;
         do {
           const page = await tx.scanEntries({ conversationId: child.id, order: "ascending" }, 200, cursor);
           for (const entry of page.items) {
-            // Workers receive assignments only through plain input submissions.
-            // A subsequent user entry therefore starts the next assignment,
-            // including when this submission ended without an answer.
-            if (entry.id > submission.entry && entry.kind === "pi.user") { ended = true; break; }
+            // Background outcome inputs belong to this assignment. Only the
+            // next application assignment ends a persistent run's transcript.
+            if (entry.id >= nextAssignment) { ended = true; break; }
             (entry.id < submission.entry ? prior : entries).push(entry);
           }
           cursor = page.next;
@@ -368,7 +399,11 @@ export class SubagentService {
     const publications = await this.database.all<{ ref: string; kind: string; summary: string }>("SELECT 'm'||number AS ref,kind,summary FROM hv_memories WHERE agent_id=? AND source_run_id=? ORDER BY number DESC LIMIT 50", agentId, run.id);
     const binding = this.binding(agentId);
     const discussion = await readRunDiscussion(binding.harness, binding.main, run);
-    return { definition, run, entries, prior, tools: toolActivity(entries, live), warnings: executionWarnings(entries), context: await this.execution.runContext(agentId, run), publications, ...discussion };
+    // Keep parent snapshots bounded: child configuration, assignments and full
+    // results belong on the linked child page, not in every parent SSE frame.
+    const children = await Promise.all((await this.childRuns(agentId, run.id)).map(async ({ id, agentId, subagentId, status, phase, childLabel, instrument, result }) => ({ run: { id, agentId, subagentId, status, phase, childLabel, instrument, result: result.slice(0, 2000) }, publicationCount: (await this.database.get<{ total: number }>("SELECT count(*) AS total FROM hv_memories WHERE agent_id=? AND source_run_id=?", agentId, id))!.total })));
+    const parent = run.parentRunId ? await this.internalRun(agentId, run.parentRunId) : undefined;
+    return { definition, run, entries, prior, tools: toolActivity(entries, live), warnings: executionWarnings(entries), context: await this.execution.runContext(agentId, run), publications, children, ...(parent ? { parent: { id: parent.id, label: parent.config.name } } : {}), ...discussion };
   }
   /** Lazily fork one finished assignment; admission never changes the worker or its result. */
   async sendRunFollowup(userId: string, agentId: string, id: string, runId: string, message: string, submissionRequestId: string): Promise<void> {
@@ -428,6 +463,7 @@ export class SubagentService {
     let watched: number | null = null;
     let discussionWatch: Awaited<ReturnType<Conversation["watch"]>> | undefined;
     let watchedDiscussion: number | null = null;
+    const backgroundWatches = new Map<number, Awaited<ReturnType<Conversation["watch"]>>>();
     try {
       while (!lifetime.aborted) {
         if (dirty) {
@@ -448,6 +484,20 @@ export class SubagentService {
             }
           }
           const binding = this.binding(agentId);
+          // Child publication and activity commits update the parent's task
+          // overview through the existing run stream, without a refresh timer.
+          const liveChildren = (await this.childRuns(agentId, runId)).filter((child) => active.includes(child.status as typeof active[number]) && child.conversationId !== null);
+          for (const [id, attached] of backgroundWatches) if (!liveChildren.some((child) => child.conversationId === id)) {
+            backgroundWatches.delete(id); await attached.stop();
+          }
+          for (const child of liveChildren) if (!backgroundWatches.has(child.conversationId!)) {
+            const conversation = await binding.harness.conversation(child.conversationId as ConversationId, context);
+            if (!conversation || lifetime.aborted) continue;
+            const attached = await conversation.watch(context);
+            backgroundWatches.set(conversation.id, attached);
+            attached.start(async () => { if (backgroundWatches.get(conversation.id) === attached) changed(); });
+            void attached.closed.then(() => { if (backgroundWatches.get(conversation.id) === attached) { backgroundWatches.delete(conversation.id); changed(); } });
+          }
           const link = await binding.main.commit(async (tx) => (await tx.doc(RunDiscussionLink, binding.main.id, runId, null)).conversationId, context);
           if (link !== null && link !== watchedDiscussion) {
             await discussionWatch?.stop();
@@ -469,7 +519,7 @@ export class SubagentService {
       lifetime.removeEventListener("abort", changed);
       listeners.delete(changed);
       if (!listeners.size) this.historyListeners.delete(id);
-      try { await Promise.all([watch?.stop(), discussionWatch?.stop()]); }
+      try { await Promise.all([watch?.stop(), discussionWatch?.stop(), ...[...backgroundWatches.values()].map((attached) => attached.stop())]); }
       finally { this.historyFeeds.delete(finished); finish(); }
     }
   }
@@ -649,6 +699,81 @@ export class SubagentService {
       .filter((target) => !actor?.runId || (target.triggers.inboxEnabled && target.enabled && target.delegatable && target.triggers.workerDelegates.includes(actor.subagentId!)))
       .map(({ id, name, description, tools, enabled, delegatable, triggers }) => ({ id, name, description, tools, enabled, delegatable, ...(triggers.inboxEnabled ? { inboxEnabled: true } : {}) }));
   }
+  async childRuns(agentId: string, id: string): Promise<SubagentRun[]> {
+    return this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.parentRunId, id))).orderBy(asc(hvSubagentRuns.createdAt), asc(hvSubagentRuns.id)).all();
+  }
+  /** Persist the slot lease separately from assignment status. Waiting parents
+   * and queued children remain active without occupying the execution pool. */
+  async acquireSlot(agentId: string, id: string, signal: AbortSignal): Promise<boolean> {
+    const original = await this.internalRun(agentId, id);
+    const deadline = original.deadlineAt ?? original.createdAt + original.config.timeoutSeconds * 1000;
+    let dirty: boolean, wake: (() => void) | undefined;
+    const changed = () => { dirty = true; wake?.(); };
+    const listeners = this.slotListeners.get(agentId) ?? new Set<() => void>();
+    this.slotListeners.set(agentId, listeners); listeners.add(changed);
+    signal.addEventListener("abort", changed);
+    const timer = setTimeout(changed, Math.max(0, deadline - Date.now()));
+    try {
+      while (true) {
+        signal.throwIfAborted();
+        dirty = false;
+        await assertAgentExecutable(this.database, agentId);
+        const admitted = await this.database.appTransaction(async (db) => {
+          const run = (await db.select().from(hvSubagentRuns).where(eq(hvSubagentRuns.id, id)).get())!;
+          if (!active.includes(run.status as typeof active[number]) || run.phase === "settled" || Date.now() >= deadline) return "expired";
+          if (run.parentRunId) {
+            const parent = await db.select().from(hvSubagentRuns).where(eq(hvSubagentRuns.id, run.parentRunId)).get();
+            if (!parent || !active.includes(parent.status as typeof active[number]) || parent.phase === "settled") return "expired";
+          }
+          if (run.phase === "executing") return "admitted";
+          // A stopping execution retains its lease until cancellation joins it.
+          const occupied = await db.select({ total: count() }).from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), inArray(hvSubagentRuns.status, active), inArray(hvSubagentRuns.phase, ["executing", "settled"]))).get();
+          if (occupied!.total >= 4) return "wait";
+          await db.update(hvSubagentRuns).set({ phase: "executing" }).where(eq(hvSubagentRuns.id, id)).run();
+          return "admitted";
+        });
+        if (admitted === "expired") return false;
+        if (admitted === "admitted") { this.historyChanged(agentId, original.subagentId); return true; }
+        // Subscribe before checking the lease. A committed release cannot be
+        // lost between the capacity check and this event-driven wait.
+        if (!dirty && !signal.aborted) await new Promise<void>((resolve) => { wake = resolve; });
+        wake = undefined;
+      }
+    } finally {
+      clearTimeout(timer); signal.removeEventListener("abort", changed); listeners.delete(changed);
+      if (!listeners.size) this.slotListeners.delete(agentId);
+    }
+  }
+  async yieldRun(run: SubagentRun, result: string): Promise<SubagentRun[]> {
+    const pending = (await this.childRuns(run.agentId, run.id)).filter((child) => child.deliveredAt === null || active.includes(child.status as typeof active[number]));
+    if (!pending.length) return [];
+    for (const child of pending) if (child.taskId === null) await this.dispatch(this.binding(run.agentId), child);
+    await this.db.update(hvSubagentRuns).set({ phase: "waiting", result }).where(and(eq(hvSubagentRuns.id, run.id), inArray(hvSubagentRuns.status, active), eq(hvSubagentRuns.phase, "executing"))).run();
+    this.historyChanged(run.agentId, run.subagentId); this.slotsChanged(run.agentId);
+    const refreshed = await this.childRuns(run.agentId, run.id);
+    return refreshed.filter((child) => pending.some((item) => item.id === child.id));
+  }
+  async settleChildren(agentId: string, parentId: string) {
+    const binding = this.binding(agentId);
+    for (const child of await this.childRuns(agentId, parentId)) {
+      if (!active.includes(child.status as typeof active[number]) || child.taskId === null) continue;
+      const task = await binding.harness.getTask(child.taskId as RunnerId, context);
+      if (task?.state.status === "terminal") {
+        await this.stopGroup(agentId, child.id);
+        await this.finish(child.id, task.state.outcome.status === "aborted" ? "cancelled" : "failed", "Background task stopped unexpectedly. Inspect publications and account/order state before retrying.");
+        await this.reported(child.id);
+      }
+    }
+  }
+  async delivered(agentId: string, parentId: string, ids: string[]) {
+    if (!ids.length) return;
+    await this.db.update(hvSubagentRuns).set({ deliveredAt: Date.now() }).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.parentRunId, parentId), inArray(hvSubagentRuns.id, ids), isNull(hvSubagentRuns.deliveredAt))).run();
+  }
+  /** Close admissions before joining child work. This never cancels orders. */
+  async stopGroup(agentId: string, id: string) {
+    await this.db.update(hvSubagentRuns).set({ phase: "settled" }).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.id, id), inArray(hvSubagentRuns.status, active))).run();
+    for (const child of await this.childRuns(agentId, id)) if (active.includes(child.status as typeof active[number])) await this.stopRun(agentId, child.id);
+  }
   async internalRun(agentId: string, id: string): Promise<SubagentRun> {
     const run = await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.id, id))).get();
     if (!run) throw new AgentError("Assignment not found", 404); return run;
@@ -677,6 +802,10 @@ export class SubagentService {
     await assertAgentExecutable(this.database, agentId);
     if (actor && (actor.agentId !== agentId || (actor.runId ? !actor.subagentId : actor.subagentId !== `main:${agentId}`))) throw new AgentError("Invalid delegation caller", 403);
     if (actor?.runId && intent !== "evaluation") throw new AgentError("Only the orchestrator can delegate operator intent", 403);
+    if (actor?.runId) {
+      const source = await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.id, actor.runId))).get();
+      if (source?.parentRunId) throw new AgentError("Background tasks cannot delegate onward", 403);
+    }
     if (refs.length > 20 || refs.some((ref) => !/^m[1-9][0-9]*$/.test(ref))) throw new AgentError("Supply up to 20 exact published research references");
     const payload: WorkerRequestPayload = { intent, reason: "delegation", task: assignment(task), callerSubagentId: actor?.subagentId ?? `main:${agentId}`, callerRunId: actor?.runId ?? null, researchRefs: [...new Set(refs)] };
     const prior = await this.db.select().from(hvWorkerRequests).where(and(eq(hvWorkerRequests.agentId, agentId), eq(hvWorkerRequests.subagentId, id), eq(hvWorkerRequests.eventKey, submissionId))).get();
@@ -709,7 +838,7 @@ export class SubagentService {
         }
         if (actor?.runId) {
           const sourceRun = await db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.id, actor.runId), eq(hvSubagentRuns.subagentId, actor.subagentId!), inArray(hvSubagentRuns.status, active))).get();
-          if (!sourceRun || sourceRun.conversationId !== actor.conversationId) throw new AgentError("Delegation caller does not match an active assignment", 403);
+          if (!sourceRun || sourceRun.parentRunId !== null || sourceRun.conversationId !== actor.conversationId) throw new AgentError("Delegation caller does not match an active assignment", 403);
           // Source permissions belong to this admitted assignment, not a later
           // definition edit. The recipient's current approval still applies.
           const source = sourceRun.config;
@@ -797,15 +926,18 @@ export class SubagentService {
     }
     if (!pending.length) return;
     const running = await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), inArray(hvSubagentRuns.status, active))).all();
-    if (running.length >= 4 || running.some((run) => run.subagentId === id) || await this.recoveryPending(agentId, id, binding)) return;
+    if (running.filter((run) => run.phase === "executing" || run.phase === "settled").length >= 4 || running.some((run) => run.subagentId === id && run.parentRunId === null) || await this.recoveryPending(agentId, id, binding)) return;
     await this.validateModel(binding.userId, target, target.thinkingLevel);
     const batch = requestBatch(pending);
     const run = await this.database.appTransaction(async (db, tx) => {
-      const admitted = (await db.insert(hvSubagentRuns).values({ id: randomUUID(), agentId, subagentId: id, requestId: `inbox:${batch[0]!.id}`, source: batch[0]!.payload.reason === "delegation" ? "delegation" : "event", task: assignment(inboxAssignment(batch)), config: target, createdAt: Date.now() }).returning().get())!;
+      const occupied = await db.select({ total: count() }).from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), inArray(hvSubagentRuns.status, active), inArray(hvSubagentRuns.phase, ["executing", "settled"]))).get();
+      if (occupied!.total >= 4) return null;
+      const admitted = (await db.insert(hvSubagentRuns).values({ id: randomUUID(), agentId, subagentId: id, requestId: `inbox:${batch[0]!.id}`, source: batch[0]!.payload.reason === "delegation" ? "delegation" : "event", task: assignment(inboxAssignment(batch)), config: target, phase: "executing", createdAt: Date.now(), deadlineAt: Date.now() + target.timeoutSeconds * 1000 }).returning().get())!;
       await this.execution.snapshotRunTx(tx, admitted);
       await db.update(hvWorkerRequests).set({ runId: admitted.id }).where(inArray(hvWorkerRequests.id, batch.map((request) => request.id))).run();
       return admitted;
     });
+    if (!run) return;
     this.historyChanged(agentId, id);
     await this.dispatch(binding, run);
   }
@@ -820,14 +952,16 @@ export class SubagentService {
       if (definition.kind !== "worker" || (source !== "manual" && !definition.enabled) || definition.archived || (source === "delegation" && !definition.delegatable)) throw new AgentError("This worker is not available for this assignment.", 409);
       await this.validateModel(binding.userId, definition, definition.thinkingLevel);
       const runs = await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), inArray(hvSubagentRuns.status, active))).all();
-      if (runs.some((run) => run.subagentId === id) || await this.recoveryPending(agentId, id, binding)) throw new AgentError("This worker already has an active assignment.", 409);
-      if (runs.length >= 4) throw new AgentError("This Agent already has four active workers.", 429);
+      if (runs.some((run) => run.subagentId === id && run.parentRunId === null) || await this.recoveryPending(agentId, id, binding)) throw new AgentError("This worker already has an active assignment.", 409);
+      if (runs.filter((run) => run.phase === "executing" || run.phase === "settled").length >= 4) throw new AgentError("This Agent already has four active workers.", 429);
       const run = await this.database.appTransaction(async (db, tx) => {
         signal?.throwIfAborted();
+        const occupied = await db.select({ total: count() }).from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), inArray(hvSubagentRuns.status, active), inArray(hvSubagentRuns.phase, ["executing", "settled"]))).get();
+        if (occupied!.total >= 4) throw new AgentError("This Agent already has four active workers.", 429);
         for (const ref of refs) {
           if (!await tx.get("SELECT number FROM hv_memories WHERE agent_id=? AND number=? AND kind='research'", agentId, Number(ref.slice(1)))) throw new AgentError("Research reference not found in this Agent", 404);
         }
-        const admitted = (await db.insert(hvSubagentRuns).values({ id: randomUUID(), agentId, subagentId: id, requestId: submissionId, source, task, config: definition, createdAt: Date.now() }).returning().all())[0]!;
+        const admitted = (await db.insert(hvSubagentRuns).values({ id: randomUUID(), agentId, subagentId: id, requestId: submissionId, source, task, config: definition, phase: "executing", createdAt: Date.now(), deadlineAt: Date.now() + definition.timeoutSeconds * 1000 }).returning().all())[0]!;
         await this.execution.snapshotRunTx(tx, admitted);
         signal?.throwIfAborted();
         return admitted;
@@ -839,9 +973,19 @@ export class SubagentService {
   private async dispatch(binding: Binding, run: SubagentRun, reportOnly = false) {
     await assertAgentExecutable(this.database, run.agentId);
     try {
+      const parent = run.parentRunId ? await this.internalRun(run.agentId, run.parentRunId) : null;
+      if (parent && (!active.includes(parent.status as typeof active[number]) || parent.phase === "settled")) {
+        await this.finish(run.id, "cancelled", "Parent assignment stopped before dispatch. Existing exchange orders were not cancelled.");
+        await this.reported(run.id);
+        return;
+      }
       const taskId = await binding.main.commit(async (tx) => {
         const receipt = await tx.doc(RunReceipt, binding.main.id, reportOnly ? `${run.id}:report` : run.id, null);
-        if (receipt.taskId === null) receipt.taskId = await tx.createTask(binding.runner, { runId: run.id, reportOnly }, { ownership: { kind: "conversation" }, background: true });
+        if (receipt.taskId === null) {
+          const owner = parent ? (await tx.doc(RunReceipt, binding.main.id, parent.id, null)).taskId : null;
+          if (parent && owner === null) throw new AgentError("Parent task ownership is unavailable", 503);
+          receipt.taskId = await tx.createTask(binding.runner, { runId: run.id, reportOnly }, parent ? { ownership: { kind: "task", taskId: owner as TaskId }, background: false } : { ownership: { kind: "conversation" }, background: true });
+        }
         return receipt.taskId;
       }, context);
       await this.db.update(hvSubagentRuns).set({ taskId }).where(eq(hvSubagentRuns.id, run.id)).run();
@@ -860,8 +1004,8 @@ export class SubagentService {
     this.historyChanged(run.agentId, run.subagentId);
   }
   async finish(id: string, status: "completed" | "failed" | "cancelled" | "skipped", result: string) {
-    const run = await this.db.update(hvSubagentRuns).set({ status, result, finishedAt: Date.now() }).where(and(eq(hvSubagentRuns.id, id), inArray(hvSubagentRuns.status, active))).returning({ agentId: hvSubagentRuns.agentId, subagentId: hvSubagentRuns.subagentId }).get();
-    if (run) this.historyChanged(run.agentId, run.subagentId);
+    const run = await this.db.update(hvSubagentRuns).set({ status: status === "completed" ? sql`CASE WHEN ${hvSubagentRuns.phase} = 'settled' THEN 'cancelled' ELSE ${status} END` : status, phase: "settled", result, finishedAt: Date.now() }).where(and(eq(hvSubagentRuns.id, id), inArray(hvSubagentRuns.status, active))).returning({ agentId: hvSubagentRuns.agentId, subagentId: hvSubagentRuns.subagentId }).get();
+    if (run) { this.historyChanged(run.agentId, run.subagentId); this.slotsChanged(run.agentId); }
   }
   async reported(id: string) { await this.db.update(hvSubagentRuns).set({ reportedAt: Date.now() }).where(eq(hvSubagentRuns.id, id)).run(); }
   async stop(userId: string, agentId: string, runId: string) {
@@ -873,14 +1017,29 @@ export class SubagentService {
         this.historyChanged(agentId, request.subagentId); return;
       }
       if (request?.runId) throw new AgentError("This request has already dispatched; stop its run explicitly", 409);
-      const run = await this.internalRun(agentId, runId), binding = this.binding(agentId);
-      if (!active.includes(run.status as typeof active[number])) return;
-      // Recover a dispatch whose application task-ID update was interrupted.
-      await this.dispatch(binding, run);
-      const current = await this.internalRun(agentId, runId);
-      await binding.harness.abortTask(current.taskId as RunnerId, context);
-      await binding.harness.waitForTask(current.taskId as RunnerId, context);
+      await this.stopRun(agentId, runId);
     });
+  }
+  /** Caller owns the Agent admission lock, or is the trusted runner lifecycle. */
+  private async stopRun(agentId: string, id: string) {
+    const run = await this.internalRun(agentId, id), binding = this.binding(agentId);
+    if (!active.includes(run.status as typeof active[number])) return;
+    await this.stopGroup(agentId, id);
+    // A crash can separate dispatch's Durable receipt and application task ID.
+    const taskId = run.taskId ?? await binding.main.commit(async (tx) => (await tx.doc(RunReceipt, binding.main.id, id, null)).taskId, context);
+    if (taskId === null) {
+      if (run.conversationId !== null) await (await binding.harness.conversation(run.conversationId as ConversationId, context))?.abort(context, { background: true });
+      await this.finish(id, "cancelled", "Assignment stopped before execution. Existing exchange orders were not cancelled.");
+      await this.reported(id);
+      return;
+    }
+    await binding.harness.abortTask(taskId as RunnerId, context);
+    await binding.harness.waitForTask(taskId as RunnerId, context);
+    // Persistent conversations can outlive the runner that originally owned
+    // them. Join their work before confirming cancellation of the application run.
+    if (run.conversationId !== null) await (await binding.harness.conversation(run.conversationId as ConversationId, context))?.abort(context, { background: true });
+    await this.finish(id, "cancelled", "Assignment stopped. Existing exchange orders were not cancelled.");
+    await this.reported(id);
   }
   start(): Promise<void> {
     this.admit();
@@ -986,11 +1145,13 @@ export class SubagentService {
         const binding = this.bindings.get(run.agentId); if (recoveryFailed.has(run.agentId) || !binding || this.host.signal(run.agentId).aborted || !await agentExecutable(this.database, run.agentId)) continue;
         await this.schedulerItem(run.agentId, run.subagentId, run.id, () => this.serial(run.agentId, async () => {
           const current = await this.internalRun(run.agentId, run.id);
-          if (current.taskId === null && active.includes(current.status as typeof active[number])) await this.dispatch(binding, current);
+          if (current.phase === "settled" && active.includes(current.status as typeof active[number])) await this.stopRun(current.agentId, current.id);
+          else if (current.taskId === null && active.includes(current.status as typeof active[number])) await this.dispatch(binding, current);
           else if (current.taskId !== null) {
             const task = await binding.harness.getTask(current.taskId as RunnerId, context);
             if (task?.state.status === "terminal" && active.includes(current.status as typeof active[number])) {
               const status = task.state.outcome.status === "aborted" ? "cancelled" : "failed";
+              await this.stopGroup(current.agentId, current.id);
               await this.finish(current.id, status, "Worker execution stopped unexpectedly. Inspect account/order state before retrying.");
               if (status === "failed") await this.dispatch(binding, current, true);
               else await this.reported(current.id);
@@ -1049,12 +1210,12 @@ export class SubagentService {
       if (!reason) subagentInput(row);
       const run = await this.database.appTransaction(async (db, tx) => {
         const running = await db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, row.agentId), inArray(hvSubagentRuns.status, active))).all();
-        if (running.some((run) => run.subagentId === row.id)) reason = "Worker already has an active assignment.";
-        else if (running.length >= 4) reason = "Agent already has four active workers.";
+        if (running.some((run) => run.subagentId === row.id && run.parentRunId === null)) reason = "Worker already has an active assignment.";
+        else if (running.filter((run) => run.phase === "executing" || run.phase === "settled").length >= 4) reason = "Agent already has four active workers.";
         // Advance the candle cursor and persist its intent atomically. Dispatch
         // is separately idempotent, so a crash cannot lose or duplicate the run.
         await db.update(hvSubagents).set({ nextRunAt: nextCandleRun(now, row.schedule, row.delaySeconds) }).where(eq(hvSubagents.id, row.id)).run();
-        const admitted = (await db.insert(hvSubagentRuns).values({ id: randomUUID(), agentId: row.agentId, subagentId: row.id, requestId: `schedule:${row.id}:${row.nextRunAt}`, source: "schedule", task: `Scheduled ${row.schedule} assignment. UTC candle close: ${new Date(row.nextRunAt! - row.delaySeconds * 1000).toISOString()}. endMs: ${row.nextRunAt! - row.delaySeconds * 1000} (UTC milliseconds, exclusive closed-candle end).\n\nCarry out your responsibilities according to your instructions.`, config: row, status: reason ? "skipped" : "queued", result: reason, createdAt: now, finishedAt: reason ? now : null, reportedAt: reason ? now : null }).returning().all())[0]!;
+        const admitted = (await db.insert(hvSubagentRuns).values({ id: randomUUID(), agentId: row.agentId, subagentId: row.id, requestId: `schedule:${row.id}:${row.nextRunAt}`, source: "schedule", task: `Scheduled ${row.schedule} assignment. UTC candle close: ${new Date(row.nextRunAt! - row.delaySeconds * 1000).toISOString()}. endMs: ${row.nextRunAt! - row.delaySeconds * 1000} (UTC milliseconds, exclusive closed-candle end).\n\nCarry out your responsibilities according to your instructions.`, config: row, status: reason ? "skipped" : "queued", phase: reason ? "settled" : "executing", deadlineAt: now + row.timeoutSeconds * 1000, result: reason, createdAt: now, finishedAt: reason ? now : null, reportedAt: reason ? now : null }).returning().all())[0]!;
         if (!reason) await this.execution.snapshotRunTx(tx, admitted);
         return admitted;
       });

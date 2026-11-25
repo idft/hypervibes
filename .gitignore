@@ -1,6 +1,8 @@
 .env
 .envsitter/
 node_modules
+/.pnpm-store/
+/.hutch/
 website/.docusaurus/
 website/build/
 HANDOFF.md

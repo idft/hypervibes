@@ -39,6 +39,13 @@ describe("bundled default sub-agent import", () => {
     const reviewer = workers.find((row) => row.templateOrigin?.id === "basic-review")!;
     expect(trader.triggers).toEqual({ inboxEnabled: true, researchSources: [analyst.id], workerDelegates: [], fills: true, orderChanges: true });
     expect(analyst.schedule).toBe("15m");
+    expect(analyst.templateOrigin?.version).toBe(14);
+    expect(trader.templateOrigin?.version).toBe(10);
+    for (const worker of [analyst, trader]) {
+      expect(worker.tools).toEqual(expect.arrayContaining(["start_background_task", "stop_background_task", "list_subagent_runs", "get_subagent_run"]));
+    }
+    expect(reviewer.tools).not.toContain("start_background_task");
+    expect(reviewer.tools).not.toContain("stop_background_task");
     expect(reviewer.schedule).toBe("1d");
     for (const worker of workers) {
       expect(worker).toMatchObject({ ...model, thinkingLevel: "", enabled: false, archived: false, persistent: false, conversationId: null, nextRunAt: null });
@@ -75,11 +82,13 @@ describe("bundled default sub-agent import", () => {
     expect(first.every((row) => !original.some((existing) => existing.id === row.id))).toBe(true);
     expect(first[1]!.triggers.researchSources).toEqual([first[0]!.id]);
     await runtime.agents.subagents.updateIdentity("owner", agent.id, first[0]!.id, "Custom analyst", "Keep this");
+    await runtime.agents.subagents.updateTools("owner", agent.id, first[0]!.id, ["list_instruments"]);
+    await runtime.agents.subagents.updateSection("owner", agent.id, first[0]!.id, "instructions", { instructions: "Keep these installed instructions" });
     await runtime.agents.subagents.archive("owner", agent.id, first[2]!.id);
     await runtime.close();
     runtime = await createRuntime(config(), options);
     const restored = await runtime.agents.subagents.importDefaults("owner", agent.id, request);
-    expect(restored[0]).toMatchObject({ name: "Custom analyst", description: "Keep this" });
+    expect(restored[0]).toMatchObject({ name: "Custom analyst", description: "Keep this", instructions: "Keep these installed instructions", tools: ["list_instruments"], enabled: false });
     expect(restored[2]!.archived).toBe(true);
     expect(await runtime.agents.subagents.list("owner", agent.id)).toHaveLength(7);
     expect((await runtime.agents.subagents.list("owner", agent.id)).filter((row) => original.some((entry) => entry.id === row.id))).toEqual(original);

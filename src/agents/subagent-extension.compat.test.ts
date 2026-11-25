@@ -2,6 +2,8 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { defineExtension } from "@earendil-works/pi-durable";
 import { describe, expect, it, vi } from "vitest";
 import { createSubagentExtension, RunReceipt } from "./subagent-extension.js";
+import { backgroundOutcomeReportLimit } from "./background-task-outcomes.js";
+import type { SubagentRun } from "../db/subagent-schema.js";
 
 type Service = Parameters<typeof createSubagentExtension>[0];
 type Execution = Parameters<typeof createSubagentExtension>[4];
@@ -9,11 +11,13 @@ type Runner = ReturnType<typeof createSubagentExtension>["runner"]["definition"]
 type Runtime = Parameters<Runner["phases"]["execute"]>[1];
 
 function fixture() {
-  const run = { id: "run", task: "Observe", createdAt: 1000, status: "running", source: "delegation", result: "Evidence", config: { timeoutSeconds: 10, name: "Worker" } };
+  const run = { id: "run", task: "Observe", createdAt: 1000, status: "running", source: "delegation", result: "Evidence", config: { timeoutSeconds: 10, name: "Worker", tools: ["get_subagent_run"] } };
   const service = {
     internalRun: vi.fn(async () => run), started: vi.fn(async () => {}),
     finish: vi.fn(async () => {}), reported: vi.fn(async () => {}),
     reportWhenReady: vi.fn(async () => false),
+    yieldRun: vi.fn(async () => []), stopGroup: vi.fn(async () => {}),
+    childRuns: vi.fn(async (): Promise<SubagentRun[]> => []), delivered: vi.fn(async () => {}),
   };
   const runner = createSubagentExtension(service as unknown as Service, "agent", defineExtension({ name: "test" }), [], {} as Execution).runner.definition;
   const wait = vi.fn(async () => ({ status: "done", type: "input", answer: 1 }));
@@ -31,13 +35,38 @@ function fixture() {
   return { runner, service, run, runtime, child, wait, cancel, execute, fire: () => fire() };
 }
 
-describe("subagent runner Durable 1.4 compatibility", () => {
+describe("subagent runner Durable 1.5 compatibility", () => {
   it("preserves the task version and checkpoint shapes", () => {
     const { runner } = fixture();
     expect(runner.version).toBe(1);
     expect(runner.initial({ runId: "run" })).toEqual({ phase: "start" });
     expect(runner.initial({ runId: "run", reportOnly: true })).toEqual({ phase: "report" });
     expect(RunReceipt.definition.checkpointWhen({ taskId: null }, [], { deltasSinceBase: 0 })).toBe(false);
+  });
+
+  it.each([true, false])("submits bounded child outcomes with retrieval permission %s", async (canInspect) => {
+    const f = fixture();
+    f.run.config.tools = canInspect ? ["get_subagent_run"] : [];
+    const children = Array.from({ length: 4 }, (_, index) => ({ id: `child-${index}`, childLabel: `Task ${index}`, instrument: "BTC", status: "completed", result: "x".repeat(20000) } as SubagentRun));
+    f.service.childRuns.mockResolvedValue(children);
+    const reports = children.map((child) => child.id);
+    const task = { id: 2, input: { runId: "run" }, state: { checkpoint: { phase: "execute", child: 3, reports } } } as Parameters<Runner["phases"]["execute"]>[0];
+    await f.runner.phases.execute(task, f.runtime as unknown as Runtime, context);
+    expect(f.child.submit).toHaveBeenCalledWith({
+      type: "input",
+      content: expect.any(String),
+      requestId: `background-results:run:${reports.join(",")}`,
+    }, context);
+    const submitted = f.child.submit.mock.calls[0] as unknown as [{ content: string }];
+    const content = submitted[0].content;
+    expect(content.length).toBeLessThanOrEqual(backgroundOutcomeReportLimit);
+    expect(content).toContain("Result preview truncated");
+    for (const child of children) {
+      expect(content).toContain(`[run ${child.id}; completed;`);
+      expect(child.result).toHaveLength(20000);
+    }
+    expect(content).toContain(canInspect ? "call get_subagent_run" : "get_subagent_run is unavailable");
+    expect(f.service.delivered).toHaveBeenCalledWith("agent", "run", reports);
   });
 
   it("disarms the fixed admission deadline after completion", async () => {

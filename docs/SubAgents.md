@@ -20,7 +20,8 @@ You can save worker instructions while a job is active. New jobs use the saved
 instructions; already queued or running jobs keep their original instructions.
 
 The optional default workers are a Technical Analyst, Trader, and Daily Reviewer.
-They start paused so you can review their configuration first.
+They start paused so you can review their configuration first. Updated templates
+do not change installed workers or grant them new tools; edit those workers to opt in.
 
 ## Run work
 
@@ -29,6 +30,33 @@ They start paused so you can review their configuration first.
 - Configure event triggers for automatic assignments.
 - Choose whether completion only saves the result, notifies the main conversation, or also wakes it to respond.
 - Enable or pause workers individually.
+
+## Background tasks
+
+A background task is a short-lived child run of an existing worker, not another
+configured sub-agent. Workers with background task tools can split independent
+assignments, such as one instrument per task. Children use fresh conversations
+and inherit the parent's model, instructions, insights, and tool permissions,
+but cannot spawn or delegate
+more work. They share the assignment deadline and the agent's live trading limits.
+Instrument scope is an instruction, not a separate host-enforced trading permission.
+
+Children publish research and trade decisions directly under the configured
+worker, with their own source runs. The parent receives their results and reports
+coverage without republishing their work. After starting children and completing
+independent work, the parent finishes its current turn. The host waits for the
+children and resumes the parent with their outcomes; no polling is needed.
+Only the parent applies its configured completion policy toward the main
+conversation.
+
+`list_subagents` lists configured workers. `list_subagent_runs` and
+`get_subagent_run` inspect both top-level assignments and background child runs.
+Automatic outcome reports can contain shortened previews; full results remain
+available through run inspection.
+
+Open a parent run to inspect its background tasks. Stop one child independently,
+or stop the parent to stop the group. Stopping does not cancel exchange orders,
+close positions, or reverse an operation already sent.
 
 ## Review and manage work
 

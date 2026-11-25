@@ -13,7 +13,7 @@ export const researchToolNames = ["codemode", "research_candles", "research_jour
 export const indicatorReadToolNames = ["indicator_list", "indicator_get", "indicator_run"] as const;
 export const indicatorDevelopToolNames = ["indicator_preview", "indicator_save"] as const;
 export const indicatorToolNames = [...indicatorReadToolNames, ...indicatorDevelopToolNames] as const;
-export const workerToolNames = [...documentationToolNames, ...hyperliquidToolNames, ...researchToolNames, ...indicatorToolNames, ...memoryToolNames, "send_notification", "list_subagents", "delegate_subagent", "list_subagent_runs", "get_subagent_run"] as const;
+export const workerToolNames = [...documentationToolNames, ...hyperliquidToolNames, ...researchToolNames, ...indicatorToolNames, ...memoryToolNames, "send_notification", "list_subagents", "delegate_subagent", "list_subagent_runs", "get_subagent_run", "start_background_task", "stop_background_task"] as const;
 
 /** Upgrade saved selections without enabling any previously unselected capability. */
 export function normalizeDelegationTools(tools: string[]): string[] {

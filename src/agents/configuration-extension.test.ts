@@ -129,7 +129,7 @@ describe("Agent-scoped configuration tools", () => {
     expect(JSON.parse(lastToolOutput)).toMatchObject({ workers: [], models: [], workersPage: { offset: 1, total: 1, nextOffset: null }, modelsPage: { offset: 100, nextOffset: null } });
     for (const target of [row, await definition(`main:${agentId}`)]) {
       await call("get_agent_configuration", { subagent_id: target.id });
-      expect(JSON.parse(lastToolOutput)).toMatchObject({ definition: { id: target.id, kind: target.kind, updatedAt: target.updatedAt, instructions: target.instructions }, instructionsPage: { offset: 0, total: target.instructions.length, nextOffset: null } });
+      expect(JSON.parse(lastToolOutput)).toMatchObject({ definition: { id: target.id, kind: target.kind, updatedAt: target.updatedAt, instructions: target.instructions.slice(0, 8000) }, instructionsPage: { offset: 0, total: target.instructions.length, nextOffset: target.instructions.length > 8000 ? 8000 : null } });
     }
     await call("list_agent_tools", { subagent_id: row.id, query: "send_notification" });
     const workerTools = JSON.parse(lastToolOutput);

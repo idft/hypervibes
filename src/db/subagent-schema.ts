@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, foreignKey, index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { check, foreignKey, index, integer, primaryKey, sqliteTable, text, uniqueIndex, type AnySQLiteColumn } from "drizzle-orm/sqlite-core";
 import { hvAgents } from "./agent-schema.js";
 import type { WorkerTriggers, WorkerRequestPayload } from "../agents/worker-triggers.js";
 
@@ -40,10 +40,18 @@ export const hvSubagentRuns = sqliteTable("hv_subagent_runs", {
   agentId: text("agent_id").notNull().references(() => hvAgents.id, { onDelete: "cascade" }),
   subagentId: text("subagent_id").notNull().references(() => hvSubagents.id, { onDelete: "cascade" }),
   requestId: text("request_id").notNull(),
+  // SQLite triggers also enforce same-Agent/same-worker links and one-level ancestry.
+  parentRunId: text("parent_run_id").references((): AnySQLiteColumn => hvSubagentRuns.id, { onDelete: "cascade" }),
+  childLabel: text("child_label"),
+  instrument: text("instrument"),
+  startHash: text("start_hash"),
   source: text("source", { enum: ["manual", "schedule", "delegation", "event"] }).notNull(),
   task: text("task").notNull(),
   config: text("config", { mode: "json" }).$type<SubagentRow>().notNull(),
   status: text("status", { enum: ["queued", "running", "completed", "failed", "cancelled", "skipped"] }).notNull().default("queued"),
+  phase: text("phase", { enum: ["queued", "executing", "waiting", "settled"] }).notNull().default("queued"),
+  deadlineAt: integer("deadline_at"),
+  deliveredAt: integer("delivered_at"),
   taskId: integer("task_id"),
   conversationId: integer("conversation_id"),
   result: text("result").notNull().default(""),
@@ -54,8 +62,11 @@ export const hvSubagentRuns = sqliteTable("hv_subagent_runs", {
   uniqueIndex("hv_subagent_runs_request_idx").on(t.agentId, t.requestId),
   uniqueIndex("hv_subagent_runs_producer_idx").on(t.agentId, t.id, t.subagentId),
   uniqueIndex("hv_subagent_runs_identity_idx").on(t.agentId, t.id),
-  uniqueIndex("hv_subagent_runs_active_idx").on(t.subagentId).where(sql`${t.status} IN ('queued', 'running')`),
+  uniqueIndex("hv_subagent_runs_active_idx").on(t.subagentId).where(sql`${t.parentRunId} IS NULL AND ${t.status} IN ('queued', 'running')`),
   index("hv_subagent_runs_history_idx").on(t.subagentId, t.createdAt),
+  index("hv_subagent_runs_parent_idx").on(t.parentRunId, t.createdAt),
+  index("hv_subagent_runs_execution_idx").on(t.agentId, t.phase, t.createdAt).where(sql`${t.status} IN ('queued', 'running')`),
+  check("hv_subagent_runs_phase", sql`${t.phase} IN ('queued', 'executing', 'waiting', 'settled')`),
 ]);
 /** Activation windows are maintained atomically by the inbox migration's SQLite triggers. */
 export const hvWorkerSubscriptions = sqliteTable("hv_worker_subscriptions", {

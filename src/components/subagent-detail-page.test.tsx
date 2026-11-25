@@ -412,6 +412,26 @@ describe("subagent pages", () => {
     await act(async () => { document.querySelector("dialog")!.dispatchEvent(new Event("cancel", { cancelable: true })); });
     expect(document.querySelector("dialog")).toBeNull();
   });
+  it("offers background tools only to workers and does not grant them without an explicit selection", async () => {
+    await render();
+    await click("Edit tools");
+    expect(document.querySelector("dialog")!.textContent).toContain("start_background_task");
+    expect(document.querySelector("dialog")!.textContent).toContain("stop_background_task");
+    const background = [...document.querySelectorAll("dialog fieldset")].find((group) => group.querySelector(":scope > legend")?.textContent?.startsWith("HyperVibes · Background tasks"))!;
+    expect(background.querySelectorAll("input:checked")).toHaveLength(0);
+    await click("Cancel");
+    expect(mocks.saveSubagentTools).not.toHaveBeenCalled();
+    await click("Edit tools");
+    await click("All tools in HyperVibes · Background tasks");
+    await click("Apply");
+    expect(mocks.saveSubagentTools).toHaveBeenCalledWith({ data: { agentId: definition.agentId, id: definition.id, tools: ["start_background_task", "stop_background_task"] } });
+    expect(container.textContent).toContain("HyperVibes · Background tasks: start_background_task, stop_background_task");
+    await render({ ...definition, kind: "orchestrator" });
+    await click("Edit tools");
+    expect(document.querySelector("dialog")!.textContent).not.toContain("start_background_task");
+    expect(document.querySelector("dialog")!.textContent).not.toContain("stop_background_task");
+    expect(document.querySelector("dialog")!.textContent).not.toContain("HyperVibes · Background tasks");
+  });
   it("groups instrument discovery under Hyperliquid without duplicating it in Research", async () => {
     await render({ ...definition, tools: ["list_instruments"] });
     expect(container.textContent).toContain("Hyperliquid: list_instruments");

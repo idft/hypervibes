@@ -496,7 +496,7 @@ describe("subagent definitions, execution and scheduling", () => {
     expect(new Set(ids).size).toBe(105);
     expect(pages[0]!.runs[0]!.task).toHaveLength(512);
     expect(ids).toEqual([...ids].sort().reverse());
-    expect(Object.keys(pages[0]!.runs[0]!).sort()).toEqual(["id", "subagentId", "source", "task", "status", "createdAt"].sort());
+    expect(Object.keys(pages[0]!.runs[0]!).sort()).toEqual(["id", "subagentId", "source", "task", "status", "createdAt", "parentRunId", "childLabel", "instrument", "phase", "deadlineAt", "deliveredAt"].sort());
     expect((await runtime.agents.subagents.history("owner", agent.id, worker.id, 999)).pagination.page).toBe(3);
     for (const page of [0, -1, 1.5, NaN, Infinity]) await expect(runtime.agents.subagents.history("owner", agent.id, worker.id, page)).rejects.toMatchObject({ status: 400 });
     await expect(runtime.agents.subagents.history("other", agent.id, worker.id)).rejects.toMatchObject({ status: 404 });
@@ -858,7 +858,7 @@ describe("subagent definitions, execution and scheduling", () => {
     faux.setResponses([fauxAssistantMessage("Work interrupted before its deadline."), fauxAssistantMessage("Must not resume stale work")]);
     const run = await runtime.agents.subagents.run("owner", agent.id, worker.id, "Expire during downtime", randomUUID());
     await vi.waitFor(() => expect(faux.state.callCount).toBe(1));
-    await runtime.db.update(hvSubagentRuns).set({ createdAt: Date.now() - 31000 }).where(eq(hvSubagentRuns.id, run.id)).run();
+    await runtime.db.update(hvSubagentRuns).set({ createdAt: Date.now() - 31000, deadlineAt: Date.now() - 1000 }).where(eq(hvSubagentRuns.id, run.id)).run();
     await runtime.close(AbortSignal.abort()); runtime = await createRuntime(config(), options());
     expect(faux.state.callCount).toBe(1); runtime.start();
     await vi.waitFor(async () => expect((await detail(agent.id, worker.id)).runs[0]?.status).toBe("failed"));

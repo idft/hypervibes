@@ -16,9 +16,10 @@ import { SubagentRunPage as SubagentRunPageComponent } from "./subagent-run-page
 let client: QueryClient;
 const SubagentRunPage = withTestQueryClient(SubagentRunPageComponent, () => client);
 const definition: SubagentRow = { id: "worker:fixture", agentId: "agent-fixture", kind: "worker", name: "Research", description: "", instructions: "Saved worker instructions", provider: "faux", modelId: "faux-1", thinkingLevel: "", tools: [], triggers: { inboxEnabled: false, workerDelegates: [], researchSources: [], fills: false, orderChanges: false }, templateOrigin: null, enabled: true, archived: false, delegatable: true, persistent: true, conversationId: null, schedule: "", delaySeconds: 30, nextRunAt: null, completion: "save", timeoutSeconds: 900, createdAt: 1, updatedAt: 1 };
-const run: SubagentRun = { id: "large-hex-id", agentId: definition.agentId, subagentId: definition.id, requestId: "request", source: "manual", task: "Full assignment prompt", config: definition, status: "completed", taskId: null, conversationId: null, result: "Complete final result", createdAt: Date.now() - 300000, finishedAt: Date.now(), reportedAt: null };
+const run: SubagentRun = { id: "large-hex-id", agentId: definition.agentId, subagentId: definition.id, requestId: "request", source: "manual", task: "Full assignment prompt", config: definition, status: "completed", phase: "settled", parentRunId: null, childLabel: null, instrument: null, startHash: null, deadlineAt: null, deliveredAt: null, taskId: null, conversationId: null, result: "Complete final result", createdAt: Date.now() - 300000, finishedAt: Date.now(), reportedAt: null };
 const entry = (id: number, kind: string, model: EntryRecord["model"]) => ({ id, kind, conversationId: 1, model }) as EntryRecord;
-const initial = {
+const initial: RunDetail = {
+  children: [],
   definition: { ...definition, instructions: "Changed since execution" }, run,
   prior: [entry(1, "pi.user", [{ role: "user", content: "Earlier assignment", timestamp: 1 }])],
   entries: [entry(2, "pi.user", [{ role: "user", content: run.task, timestamp: 1 }]), entry(3, "pi.assistant", [fauxAssistantMessage([{ type: "thinking", thinking: "Reasoning evidence" }, { type: "text", text: "Full assistant response" }, { type: "toolCall", id: "call", name: "get_account", arguments: { coin: "BTC" } }], { stopReason: "toolUse", timestamp: 1 })]), entry(4, "pi.tool", [{ role: "toolResult", toolCallId: "call", toolName: "get_account", content: [{ type: "text", text: "Complete tool output" }], isError: false, timestamp: 1 }])],
@@ -46,6 +47,77 @@ describe("sub-agent run history and details", () => {
   async function snapshot(detail: RunDetail) {
     await act(async () => RunSource.instances.at(-1)!.dispatchEvent(new MessageEvent("run", { data: JSON.stringify(detail) })));
   }
+  it("keeps an empty background section hidden and the original parent result intact", async () => {
+    await act(async () => root.render(<SubagentRunPage initial={initial} />));
+    expect(container.querySelector('[aria-label="Background tasks"]')).toBeNull();
+    expect(container.textContent).toContain("Full assistant response");
+    expect(container.querySelector('[aria-label="Run breadcrumb"]')?.textContent).not.toContain("Parent:");
+  });
+  it("shows child navigation, phases, publication counts, and partial failures from snapshots", async () => {
+    const child = { ...run, id: "child/btc", parentRunId: run.id, childLabel: "BTC analysis", instrument: "BTC", status: "queued" as const, phase: "queued" as const, result: "" };
+    const detail: RunDetail = { ...initial, run: { ...run, status: "running", phase: "waiting" }, children: [{ run: child, publicationCount: 0 }, { run: { ...child, id: "child/eth", childLabel: "ETH analysis", instrument: "ETH", status: "failed", phase: "settled", result: "Research provider unavailable" }, publicationCount: 1 }] };
+    await act(async () => root.render(<SubagentRunPage initial={detail} />));
+    const section = container.querySelector('[aria-label="Background tasks"]')!;
+    expect(section.querySelector("h2")?.textContent).toBe("Background tasks");
+    const rows = section.querySelectorAll("li");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.textContent).toContain("BTC analysis · BTC");
+    expect(rows[0]!.textContent).toContain("Waiting to start");
+    expect(rows[0]!.textContent).toContain("0 publications");
+    expect(rows[0]!.querySelector("a")?.getAttribute("href")).toBe(`/agents/${run.agentId}/sub-agents/worker%3Afixture/runs/child%2Fbtc`);
+    expect(rows[0]!.querySelector("a")?.textContent).toContain("Activity and result");
+    expect(rows[1]!.textContent).toContain("failed");
+    expect(rows[1]!.textContent).toContain("Research provider unavailable");
+    expect(rows[1]!.textContent).toContain("1 publication");
+    expect(rows[1]!.querySelector("button")).toBeNull();
+    expect(container.querySelector('[aria-label="Run header"]')?.textContent).toContain("Waiting for background tasks");
+    expect(container.querySelector('[aria-label="Conversation transcript"] > [role="status"]')?.textContent).toBe("Waiting for background tasks…");
+    expect(container.querySelector("form")).toBeNull();
+    await snapshot({ ...detail, run: { ...detail.run, phase: "executing" }, children: [{ run: { ...child, status: "completed", phase: "settled", result: "Child finished" }, publicationCount: 2 }, detail.children![1]!] });
+    expect(section.querySelector("li")?.textContent).toContain("completed");
+    expect(section.querySelector("li")?.textContent).toContain("2 publications");
+    expect(section.querySelector("li button")).toBeNull();
+    expect(container.querySelector('[aria-label="Run header"]')?.textContent).toContain("Executing");
+    expect(container.textContent).not.toContain("Waiting for background tasks");
+    expect(container.textContent).toContain("Full assistant response");
+    expect(container.textContent).not.toContain("Child finished");
+    expect(client.getQueryData<RunDetail>(["subagents", run.agentId, "run", run.subagentId, run.id])?.children?.[0]?.publicationCount).toBe(2);
+    expect(RunSource.instances).toHaveLength(1);
+  });
+  it("links a child back to its parent and preserves tool-free finished discussions", async () => {
+    const detail: RunDetail = { ...initial, run: { ...run, id: "child", parentRunId: "parent/run", childLabel: "ETH analysis", instrument: "ETH", config: { ...definition, tools: ["submit_order"] } }, parent: { id: "parent/run", label: "Market analysis" }, entries: [] };
+    await act(async () => root.render(<SubagentRunPage initial={detail} />));
+    const link = [...container.querySelectorAll("a")].find((item) => item.textContent === "Parent: Market analysis")!;
+    expect(link.getAttribute("href")).toBe(`/agents/${run.agentId}/sub-agents/worker%3Afixture/runs/parent%2Frun`);
+    expect(container.querySelector('[aria-current="page"]')?.textContent).toContain("ETH analysis");
+    expect(container.textContent).toContain("No transcript entries yet.");
+    expect(container.querySelector('[aria-label="Follow-up discussion"]')?.textContent).toContain("Read-only");
+    await typeFollowup("Explain the missing publications");
+    await submitFollowup();
+    expect(mocks.sendSubagentRunFollowup).toHaveBeenCalledWith({ data: { agentId: run.agentId, id: run.subagentId, runId: "child", message: "Explain the missing publications", requestId: expect.any(String) } });
+    expect(mocks.stopSubagentRun).not.toHaveBeenCalled();
+  });
+  it("stops only the selected child, disables duplicate stops, and reports access errors without changing state", async () => {
+    let reject!: (error: Error) => void;
+    mocks.stopSubagentRun.mockImplementation(() => new Promise<void>((_resolve, fail) => { reject = fail; }));
+    const child = { ...run, id: "child", childLabel: "BTC", parentRunId: run.id, status: "running" as const, phase: "executing" as const };
+    const detail: RunDetail = { ...initial, run: { ...run, status: "running", phase: "waiting" }, children: [{ run: child, publicationCount: 0 }, { run: { ...child, id: "sibling", childLabel: "ETH" }, publicationCount: 0 }] };
+    await act(async () => root.render(<SubagentRunPage initial={detail} />));
+    const stop = container.querySelector<HTMLButtonElement>('[aria-label="Stop background task BTC"]')!;
+    await act(async () => { stop.click(); stop.click(); });
+    expect(mocks.stopSubagentRun).toHaveBeenCalledExactlyOnceWith({ data: { agentId: run.agentId, runId: "child" } });
+    expect(stop.disabled).toBe(true);
+    expect(container.querySelector<HTMLButtonElement>('[aria-label="Stop background task ETH"]')?.disabled).toBe(true);
+    await act(async () => reject(new Error("You cannot stop this run")));
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("You cannot stop this run");
+    expect(stop.disabled).toBe(false);
+    expect(container.querySelector('[aria-label="Background tasks"]')?.textContent).toContain("Executing");
+    await snapshot({ ...detail, children: [{ run: { ...child, status: "cancelled", phase: "settled", result: "" }, publicationCount: 0 }, detail.children![1]!] });
+    const rows = container.querySelectorAll('[aria-label="Background tasks"] li');
+    expect(rows[0]!.textContent).toContain("Task cancelled.");
+    expect(rows[0]!.querySelector("button")).toBeNull();
+    expect(rows[1]!.querySelector("button")).not.toBeNull();
+  });
   it.each(["completed", "failed", "cancelled"] as const)("adds a read-only discussion and accessible footer for %s runs", async (status) => {
     await act(async () => root.render(<SubagentRunPage initial={{ ...initial, run: { ...run, status } }} />));
     const transcript = container.querySelector('[aria-label="Conversation transcript"]')!;

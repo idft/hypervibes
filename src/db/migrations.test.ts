@@ -11,6 +11,12 @@ import { migrateApplication } from "./migrations.js";
 
 const source = fileURLToPath(new URL("./migrations/", import.meta.url));
 const totalMigrations = readdirSync(source).length;
+function copyMigrationsBefore(destination: string, boundary: string) {
+  mkdirSync(destination);
+  for (const name of readdirSync(source).filter((name) => name < boundary)) {
+    cpSync(join(source, name), join(destination, name), { recursive: true });
+  }
+}
 
 describe("generated SQLite auth migrations", () => {
   let directory: string;
@@ -31,13 +37,12 @@ describe("generated SQLite auth migrations", () => {
 
   it("adds notifications without changing saved workers and seeds an observation floor instead of replaying history", () => {
     const previous = join(directory, "before-notifications");
-    cpSync(source, previous, { recursive: true });
-    rmSync(join(previous, "20261022101559_notifications"), { recursive: true });
+    copyMigrationsBefore(previous, "20261022101559_notifications");
     migrate(drizzle({ client: connection }), { migrationsFolder: previous, migrationsTable: "hv_schema_migrations" });
     connection.exec(`INSERT INTO hv_users(id,name,email) VALUES ('owner','Owner','owner@example.test');
       INSERT INTO hv_agents(id,user_id,name,creation_request_id,created_at,updated_at) VALUES ('a','owner','A','a',1,1);
       INSERT INTO hv_subagents(id,agent_id,kind,name,instructions,provider,model_id,tools,created_at,updated_at) VALUES ('reviewer','a','worker','Custom review','Keep my instructions','faux','faux','["publish_review"]',1,1);`);
-    expect(migrateApplication(connection)).toEqual({ applied: 1, total: totalMigrations });
+    expect(migrateApplication(connection)).toEqual({ applied: totalMigrations - readdirSync(previous).length, total: totalMigrations });
     const settings = connection.prepare("SELECT enabled,submissions,fills,enabled_since,fills_since FROM hv_notification_settings WHERE agent_id='a'").get();
     expect(settings).toMatchObject({ enabled: 1, submissions: 1, fills: 1 });
     expect(Number(settings?.enabled_since)).toBeGreaterThan(1);
@@ -60,18 +65,7 @@ describe("generated SQLite auth migrations", () => {
 
   it("upgrades the prior application schema without resetting existing agents", () => {
     const previous = join(directory, "previous-migrations");
-    cpSync(source, previous, { recursive: true });
-    rmSync(join(previous, "20261022101559_notifications"), { recursive: true });
-    rmSync(join(previous, "20261022015813_pine_indicators"), { recursive: true });
-    rmSync(join(previous, "20261021051229_chart_workspace"), { recursive: true });
-    rmSync(join(previous, "20261016040641_provider_connections"), { recursive: true });
-    rmSync(join(previous, "20261016061831_trade_journal"), { recursive: true });
-    rmSync(join(previous, "20261016080320_order_execution"), { recursive: true });
-    rmSync(join(previous, "20261016181110_subagents"), { recursive: true });
-    rmSync(join(previous, "20261017222959_research_artifacts"), { recursive: true });
-    rmSync(join(previous, "20261018061531_memories_and_insights"), { recursive: true });
-    rmSync(join(previous, "20261020091156_worker_event_inbox"), { recursive: true });
-    rmSync(join(previous, "20261021222116_gateways"), { recursive: true });
+    copyMigrationsBefore(previous, "20261016040641_provider_connections");
     const db = drizzle({ client: connection });
     migrate(db, { migrationsFolder: previous, migrationsTable: "hv_schema_migrations" });
     connection.exec("INSERT INTO hv_users (id, name, email) VALUES ('owner', 'Wallet', 'owner@example.test')");
@@ -84,13 +78,7 @@ describe("generated SQLite auth migrations", () => {
 
   it("upgrades the seven-migration schema additively and enforces same-Agent audit references", () => {
     const previous = join(directory, "seven-migrations");
-    cpSync(source, previous, { recursive: true });
-    rmSync(join(previous, "20261022101559_notifications"), { recursive: true });
-    rmSync(join(previous, "20261022015813_pine_indicators"), { recursive: true });
-    rmSync(join(previous, "20261021051229_chart_workspace"), { recursive: true });
-    rmSync(join(previous, "20261018061531_memories_and_insights"), { recursive: true });
-    rmSync(join(previous, "20261020091156_worker_event_inbox"), { recursive: true });
-    rmSync(join(previous, "20261021222116_gateways"), { recursive: true });
+    copyMigrationsBefore(previous, "20261018061531_memories_and_insights");
     const db = drizzle({ client: connection });
     migrate(db, { migrationsFolder: previous, migrationsTable: "hv_schema_migrations" });
     expect(connection.prepare("SELECT count(*) AS count FROM hv_schema_migrations").get()?.count).toBe(7);
@@ -120,17 +108,13 @@ describe("generated SQLite auth migrations", () => {
 
   it("adds the inbox without changing saved schedules, instructions, or existing run configuration", () => {
     const previous = join(directory, "eight-migrations");
-    cpSync(source, previous, { recursive: true });
-    rmSync(join(previous, "20261022101559_notifications"), { recursive: true });
-    rmSync(join(previous, "20261022015813_pine_indicators"), { recursive: true });
-    rmSync(join(previous, "20261021051229_chart_workspace"), { recursive: true });
-    rmSync(join(previous, "20261020091156_worker_event_inbox"), { recursive: true });
+    copyMigrationsBefore(previous, "20261020091156_worker_event_inbox");
     migrate(drizzle({ client: connection }), { migrationsFolder: previous, migrationsTable: "hv_schema_migrations" });
     connection.exec(`INSERT INTO hv_users(id,name,email) VALUES ('owner','Owner','owner@example.test');
       INSERT INTO hv_agents(id,user_id,name,creation_request_id,created_at,updated_at) VALUES ('a','owner','A','a',1,1),('b','owner','B','b',1,1);
       INSERT INTO hv_subagents(id,agent_id,kind,name,instructions,provider,model_id,tools,schedule,created_at,updated_at) VALUES ('worker-a','a','worker','Trader','saved custom instructions','faux','faux','[]','5m',1,1),('other-a','a','worker','Other','unchanged','faux','faux','[]','',1,1),('worker-b','b','worker','B','unchanged','faux','faux','[]','',1,1);
       INSERT INTO hv_subagent_runs(id,agent_id,subagent_id,request_id,source,task,config,status,created_at) VALUES ('old-run','a','worker-a','old-run','manual','saved task','{}','completed',1);`);
-    expect(migrateApplication(connection)).toEqual({ applied: 4, total: totalMigrations });
+    expect(migrateApplication(connection)).toEqual({ applied: totalMigrations - readdirSync(previous).length, total: totalMigrations });
     expect(connection.prepare("SELECT instructions,schedule,triggers FROM hv_subagents WHERE id='worker-a'").get()).toMatchObject({ instructions: "saved custom instructions", schedule: "5m", triggers: '{"inboxEnabled":false,"workerDelegates":[],"researchSources":[],"fills":false,"orderChanges":false}' });
     expect(connection.prepare("SELECT config FROM hv_subagent_runs").get()?.config).toBe("{}");
     connection.exec(`UPDATE hv_subagents SET triggers='{"inboxEnabled":true}' WHERE id IN ('worker-a','other-a')`);

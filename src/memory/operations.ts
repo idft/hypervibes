@@ -36,8 +36,8 @@ export async function assertActiveActor(tx: SqliteExecutor, actor: MemoryActor) 
   if (actor.subagentId && owner.enabled !== 1) throw new AgentError("Agent is disabled", 409);
   if (actor.runId) {
     if (!actor.subagentId) throw new AgentError("Missing run producer", 403);
-    const run = await tx.get<{ status: string; conversation_id: number | null }>("SELECT status,conversation_id FROM hv_subagent_runs WHERE agent_id=? AND id=? AND subagent_id=?", actor.agentId, actor.runId, actor.subagentId);
-    if (!run || !["queued", "running"].includes(run.status) || (run.conversation_id !== null && run.conversation_id !== actor.conversationId)) throw new AgentError("Run is no longer active or does not match execution", 409);
+    const run = await tx.get<{ status: string; phase: string; conversation_id: number | null; parent_run_id: string | null; parent_status: string | null; parent_phase: string | null }>("SELECT r.status,r.phase,r.conversation_id,r.parent_run_id,p.status AS parent_status,p.phase AS parent_phase FROM hv_subagent_runs r LEFT JOIN hv_subagent_runs p ON p.id=r.parent_run_id AND p.agent_id=r.agent_id WHERE r.agent_id=? AND r.id=? AND r.subagent_id=?", actor.agentId, actor.runId, actor.subagentId);
+    if (!run || !["queued", "running"].includes(run.status) || run.phase === "settled" || (run.parent_run_id !== null && (!run.parent_status || !["queued", "running"].includes(run.parent_status) || run.parent_phase === "settled")) || (run.conversation_id !== null && run.conversation_id !== actor.conversationId)) throw new AgentError("Run is no longer active or does not match execution", 409);
   } else if (actor.subagentId) {
     const root = await tx.get("SELECT id FROM hv_subagents WHERE agent_id=? AND id=? AND kind='orchestrator' AND archived=0", actor.agentId, actor.subagentId);
     if (!root) throw new AgentError("Invalid root producer", 403);

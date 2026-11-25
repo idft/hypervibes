@@ -54,7 +54,7 @@ function IdentityDialog({ value, onCancel, onApply }: { value: Identity; onCance
   </ConfigDialog>;
 }
 
-const toolGroups: { name: string; tools: readonly string[]; mainOnly?: boolean; required?: boolean }[] = [
+const toolGroups: { name: string; tools: readonly string[]; mainOnly?: boolean; workerOnly?: boolean; required?: boolean }[] = [
   { name: "Hyperliquid", tools: hyperliquidToolNames },
   { name: "Research · Code Mode & Artifacts", tools: researchToolNames },
   { name: "Indicators — Read & Calculate", tools: indicatorReadToolNames },
@@ -65,6 +65,7 @@ const toolGroups: { name: string; tools: readonly string[]; mainOnly?: boolean; 
   { name: "HyperVibes · Documentation", tools: documentationToolNames },
   { name: "HyperVibes · Notifications", tools: ["send_notification"] },
   { name: "HyperVibes · Subagents", tools: ["list_subagents", "delegate_subagent", "list_subagent_runs", "get_subagent_run"] },
+  { name: "HyperVibes · Background tasks", tools: ["start_background_task", "stop_background_task"], workerOnly: true },
 ];
 
 export function ToolPicker({ tools, onChange, main = false }: { tools: string[]; onChange: (tools: string[]) => Promise<void>; main?: boolean }) {
@@ -73,7 +74,7 @@ export function ToolPicker({ tools, onChange, main = false }: { tools: string[];
   return <section className="space-y-2">
     <header className="flex items-center justify-between gap-4"><h3 className="font-medium text-white">Tools</h3><button type="button" aria-haspopup="dialog" onClick={() => setOpen(true)} className={configButton}>Edit tools</button></header>
     <p className="text-sm text-zinc-400">{allowedTools.length ? `${allowedTools.length} ${allowedTools.length === 1 ? "tool" : "tools"} allowed` : "No tools allowed"}</p>
-    {toolGroups.filter((group) => main || !group.mainOnly).map((group) => {
+    {toolGroups.filter((group) => main ? !group.workerOnly : !group.mainOnly).map((group) => {
       const enabled = group.tools.filter((name) => allowedTools.includes(name));
       if (!enabled.length) return null;
       const summary = `${group.name}: ${enabled.join(", ")}`;
@@ -96,7 +97,7 @@ function ToolDialog({ tools, onCancel, onApply, main }: { tools: string[]; onCan
     catch (cause) { setError(cause instanceof Error ? cause.message : "Unable to save tools. Please retry."); }
     finally { inFlight.current = false; setSaving(false); }
   }
-  const groups = toolGroups.filter((group) => main || !group.mainOnly).map((group) => ({ ...group, visibleTools: group.tools.filter((name) => `${group.name} ${name}`.toLowerCase().includes(search.trim().toLowerCase())) })).filter((group) => group.visibleTools.length);
+  const groups = toolGroups.filter((group) => main ? !group.workerOnly : !group.mainOnly).map((group) => ({ ...group, visibleTools: group.tools.filter((name) => `${group.name} ${name}`.toLowerCase().includes(search.trim().toLowerCase())) })).filter((group) => group.visibleTools.length);
   return <ConfigDialog title="Allowed tools" onCancel={() => { if (!inFlight.current) onCancel(); }} onApply={() => { void apply(); }} applyDisabled={saving}>
     <fieldset disabled={saving} className="space-y-4 disabled:opacity-60">
     <label className="block space-y-2 text-sm">Search extensions and tools<input autoFocus type="search" value={search} onChange={(event) => setSearch(event.target.value)} className={configInput} /></label>

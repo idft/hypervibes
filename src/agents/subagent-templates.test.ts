@@ -42,7 +42,7 @@ describe("bundled editable worker manifests", () => {
     expect(template.instructions).toBe(analysisManifest.instructions.join("\n\n"));
     expect(template.instructions.startsWith("## Role\n\n")).toBe(true);
     expect(template.instructions).toContain("\n\n## Example strategy\n\n");
-    expect(template.instructions.match(/^## /gm)).toHaveLength(6);
+    expect(template.instructions.match(/^## /gm)).toHaveLength(7);
   });
   it.each(["save", "notify"])("preserves %s completion without waking the orchestrator", (completion) => {
     expect(parseTemplateManifest({ ...analysisManifest, defaults: { ...analysisManifest.defaults, completion } }).defaults.completion).toBe(completion);
@@ -72,6 +72,59 @@ describe("bundled editable worker manifests", () => {
     expect(second.instructions).not.toBe("Mutated copy");
     expect(subagentInput(second).tools).toEqual(second.tools);
   });
+  it("enables background tasks and run inspection only for the analyst and trader defaults", () => {
+    const backgroundTools = ["start_background_task", "stop_background_task"];
+    expect(tradingManifest.version).toBe(10);
+    for (const template of subagentTemplates) {
+      const affected = ["basic-analysis", "basic-trading"].includes(template.id);
+      expect(template.tools.filter((tool) => backgroundTools.includes(tool))).toEqual(affected ? backgroundTools : []);
+      if (affected) expect(template.tools).toEqual(expect.arrayContaining(["list_subagent_runs", "get_subagent_run"]));
+      expect(template.defaults.enabled).toBe(false);
+      expect(template.tools).not.toContain("delegate_subagent");
+      expect(template.tools).not.toContain("list_subagents");
+    }
+  });
+  it.each(["basic-analysis", "basic-trading"])("keeps inherited %s child instructions scoped and one level deep", (id) => {
+    const { instructions } = templateDraft(id, { provider: "operator-selected", modelId: "operator-model", thinkingLevel: "" });
+    expect(instructions).toContain("fresh conversation");
+    expect(instructions).toContain("frozen model, thinking level, instructions, insights and permitted tools");
+    expect(instructions).toContain("except start_background_task, stop_background_task, delegate_subagent and list_subagents");
+    expect(instructions).toContain("A child must perform only its supplied assignment; it must not spawn, stop siblings or delegate through another worker");
+    expect(instructions).toContain("Keep single-instrument work direct when spawning adds no value");
+    expect(instructions).toContain("Instrument scope is an assignment instruction, not a hard host permission");
+    expect(instructions).toContain("share the parent's fixed deadline, including queue time");
+    expect(instructions).toContain("At most 32 total children");
+    expect(instructions).toContain("only 4 worker conversations can execute per Agent at once");
+    expect(instructions).toContain("Queued children and parents waiting for children do not consume execution slots");
+    expect(instructions).toContain("Only the parent follows its configured completion policy");
+  });
+  it("assigns a common analyst evidence boundary and direct child publication without duplicate parent reports", () => {
+    const { instructions } = templateDraft("basic-analysis", { provider: "operator-selected", modelId: "operator-model", thinkingLevel: "" });
+    expect(instructions).toContain("common exclusive closed-candle evidence boundary");
+    expect(instructions).toContain("Resolve a common evidence boundary before starting children");
+    expect(instructions).toContain("Each analyst child must publish its own standalone research directly with publish_research");
+    expect(instructions).toContain("its child run remains the source");
+    expect(instructions).toContain("checks publication coverage");
+    expect(instructions).toContain("reports missing, failed or incomplete work without copying or republishing child reports");
+    expect(instructions).toContain("Do not analyze or publish the same instrument concurrently with its child");
+    expect(instructions).toContain("A completed child response alone does not prove publication");
+  });
+  it("limits trader children to independent instruments without multiplying authority, budgets or retries", () => {
+    const { instructions } = templateDraft("basic-trading", { provider: "operator-selected", modelId: "operator-model", thinkingLevel: "" });
+    expect(instructions).toContain("Carry the original assignment intent, exact user size and TP/SL instructions");
+    expect(instructions).toContain("Never relabel an evaluation or account event as an operator_trade request");
+    expect(instructions).toContain("Never multiply a shared budget or total order quantity across instruments");
+    expect(instructions).toContain("if allocation is unspecified, ask");
+    expect(instructions).toContain("Each trader child manages only its assigned instrument and records its own decisions directly with record_trade_decision");
+    expect(instructions).toContain("Read the whole account for context, but do not repair or trade unrelated instruments from a child");
+    expect(instructions).toContain("Every actual position within your assigned instrument scope");
+    expect(instructions).toContain("The parent must not simultaneously trade an instrument delegated to a child or start duplicate assignments");
+    expect(instructions).toContain("there is no separate child balance or reserved capacity");
+    expect(instructions).toContain("Use the child run identifier in globally unique order request_ids");
+    expect(instructions).toContain("keep each ID stable on retry");
+    expect(instructions).toContain("Do not automatically rerun uncertain trading outcomes; reconcile the original request_id instead");
+    expect(instructions).toContain("Stopping a child does not stop siblings, cancel exchange orders or reverse an operation already sent");
+  });
   it("gives the analyst Code Mode, all TA and artifact tools without trading permissions", () => {
     const draft = templateDraft("basic-analysis", { provider: "operator-selected", modelId: "operator-model", thinkingLevel: "" });
     expect(draft.tools).toEqual(expect.arrayContaining(["list_instruments", "codemode", "research_candles", ...indicatorReadToolNames, ...researchToolNames.filter((name) => name.startsWith("artifact_")), "publish_research"]));
@@ -91,7 +144,7 @@ describe("bundled editable worker manifests", () => {
   });
   it("guides safe analyst report code without imposing a report schema", () => {
     const codeMode = analysisManifest.instructions.find((section) => section.startsWith("## Code Mode and artifacts\n\n"))!;
-    expect(analysisManifest.version).toBe(13);
+    expect(analysisManifest.version).toBe(14);
     expect(codeMode).toContain("tool-provided researchReportExample in technical evidence guidance");
     expect(codeMode).toContain("Select candle `.close` explicitly; never format candle-end ISO text as a price");
     expect(codeMode).toContain('`typeof value === "number"` and `Number.isFinite(value)`');
