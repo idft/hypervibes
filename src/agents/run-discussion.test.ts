@@ -1,3 +1,4 @@
+import { seedUsers, seedRun } from "./document-test-fixtures.js";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -8,8 +9,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { hvUsers } from "../db/auth-schema.js";
-import { hvSubagentRuns } from "../db/subagent-schema.js";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
 import { RunDiscussionLink } from "./run-discussion.js";
@@ -69,10 +68,10 @@ describe("read-only branched run discussions", () => {
     faux = fauxProvider({ models: [{ id: "original", reasoning: true }, { id: "changed", reasoning: true }], tokenSize: { min: 1, max: 1 }, tokensPerSecond: 100 });
     models = createModels(); models.setProvider(faux.provider);
     runtime = await createRuntime(config(), options());
-    await runtime.db.insert(hvUsers).values([
+    await seedUsers(runtime.database, [
       { id: "owner", name: "Owner", email: "owner@example.test" },
       { id: "other", name: "Other", email: "other@example.test" },
-    ]).run();
+    ]);
     runtime.start(); await runtime.agents.subagents.tick();
   });
   afterEach(async () => {
@@ -341,10 +340,10 @@ describe("read-only branched run discussions", () => {
     ] as const) await expect(runtime.agents.subagents.sendRunFollowup(userId, agentId, workerId, runId, "Denied", randomUUID())).rejects.toMatchObject({ status: 404 });
     for (const status of ["skipped", "failed", "cancelled"] as const) {
       const id = randomUUID();
-      await runtime.db.insert(hvSubagentRuns).values({
+      await seedRun(runtime.database, {
         id, agentId: agent.id, subagentId: worker.id, requestId: randomUUID(), source: "manual", task: "Never started",
         config: worker, status, result: "No conversation was started", createdAt: Date.now(),
-      }).run();
+      });
       const unavailable = await runDetail(agent.id, worker.id, id);
       expect(unavailable.discussion).toBeUndefined();
       expect(unavailable.discussionUnavailable).toEqual(expect.any(String));

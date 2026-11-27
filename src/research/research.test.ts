@@ -17,6 +17,9 @@ import { researchJournal } from "./journal.js";
 import { indicatorReadToolNames } from "../agents/subagent-input.js";
 import { createIndicatorExtension } from "../indicators/durable-extension.js";
 import { createResearchResponder } from "./tool-response.js";
+import { putAuthRecord } from "../db/auth-schema.js";
+import { artifactDocuments } from "./artifacts.js";
+import { journalAccount, journalSync, journalSyncs, putJournalEntry, flushJournalIndexes } from "../hyperliquid/journal-documents.js";
 
 // All databases are disposable; no exchange HTTP, listening ports or model calls.
 describe("Code Mode research and artifacts", () => {
@@ -28,14 +31,19 @@ describe("Code Mode research and artifacts", () => {
     directory = mkdtempSync(join(tmpdir(), "hv-research-"));
     faux = fauxProvider(); models = createModels(); models.setProvider(faux.provider);
     runtime = await createRuntime(testConfig({ APP_SQLITE_PATH: join(directory, "app.sqlite") }), { models, model: { provider: faux.getModel().provider, modelId: faux.getModel().id }, journalHistoryFetcher: async () => [], journalFeedFactory: () => ({ close: async () => {} }), accountFeedFactory: () => ({ close: async () => {} }) });
-    await runtime.database.run("INSERT INTO hv_users(id,name,email) VALUES ('owner','Owner','owner@example.test')");
+    await runtime.database.documents(async (tx) => {
+      await putAuthRecord(tx, "hvUsers", {
+        id: "owner", name: "Owner", email: "owner@example.test", emailVerified: false,
+        createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+      });
+    });
     agentId = (await runtime.agents.create("owner", "Research", randomUUID(), `0x${"1".repeat(40)}`)).id;
     otherAgentId = (await runtime.agents.create("owner", "Other", randomUUID(), `0x${"2".repeat(40)}`)).id;
   });
   afterEach(async () => { await harness?.close(context); harness = undefined; await runtime.close(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }); });
   const report = { title: "Research", mediaType: "text/markdown" as const, content: "# Analysis\nEvidence, not instructions.", tags: ["BTC", "btc", "volatility"], instrument: "BTC", interval: "1h" };
 
-  it("stores BLOBs with normalized tags; immutable operation keys deduplicate concurrent recovery", async () => {
+  it("preserves payload bytes and normalized tags; immutable operation keys deduplicate concurrent recovery", async () => {
     const service = runtime.agents.research.artifacts;
     const [a, b] = await Promise.all([service.create(agentId, "same-task", report), service.create(agentId, "same-task", report)]);
     expect(a.id).toBe(b.id); expect(a.tags).toEqual(["btc", "volatility"]);
@@ -44,13 +52,15 @@ describe("Code Mode research and artifacts", () => {
     await expect(service.create(agentId, "same-task", { ...report, content: "different" })).rejects.toThrow("different content");
     await expect(service.get(otherAgentId, a.id)).rejects.toThrow("unavailable");
     expect((await service.list(otherAgentId)).items).toEqual([]);
-    expect(await runtime.database.get("SELECT typeof(payload) AS kind FROM hv_artifacts")).toMatchObject({ kind: "blob" });
+    expect((await service.get(agentId, a.id)).payload).toEqual(Buffer.from(report.content, "utf8"));
   });
   it("supports embedded same-Agent attachments and protects them until reports expire", async () => {
     const service = runtime.agents.research.artifacts;
     const child = await service.create(agentId, "csv", { title: "Data", mediaType: "text/csv", content: "close\n10", retained: false });
     const parent = await service.create(agentId, "report", { ...report, content: `Data: artifact:${child.id}`, retained: true });
-    await runtime.database.run("UPDATE hv_artifacts SET expires_at=0 WHERE id=?", child.id);
+    await runtime.database.documents(async (tx) => {
+      (await tx.doc(artifactDocuments,agentId,null)).items.find((item) => item.id === child.id)!.expiresAt = 0;
+    });
     await service.cleanup();
     expect((await service.get(agentId, child.id)).id).toBe(child.id);
     expect((await service.get(agentId, parent.id)).attachments).toMatchObject([{ id: child.id }]);
@@ -68,10 +78,13 @@ describe("Code Mode research and artifacts", () => {
     await expect(service.read(agentId, item.id, -1)).rejects.toThrow("bounds");
     await expect(service.create(agentId, "bad", { title: "Bad", mediaType: "image/png", encoding: "base64", content: Buffer.from("not a png").toString("base64") })).rejects.toThrow("signature");
     await expect(service.create(agentId, "big", { ...report, content: "x".repeat(5 * 1024 * 1024 + 1) })).rejects.toThrow("5 MiB");
-    await runtime.database.run("UPDATE hv_artifacts SET expires_at=0 WHERE id=?", item.id);
+    await runtime.database.documents(async (tx) => {
+      (await tx.doc(artifactDocuments,agentId,null)).items.find((record) => record.id === item.id)!.expiresAt = 0;
+    });
     expect((await service.list(agentId)).items).toEqual([]);
     await service.cleanup();
-    expect(await runtime.database.get("SELECT id FROM hv_artifacts WHERE id=?", item.id)).toBeUndefined();
+    await expect(service.get(agentId, item.id)).rejects.toThrow("unavailable");
+    expect(await runtime.database.documents(async (tx) => (await tx.doc(artifactDocuments,agentId,null)).items.some((record) => record.id === item.id))).toBe(false);
     // A small receipt survives cleanup; delayed recovery cannot resurrect data.
     await expect(service.create(agentId, "long", { ...report, content: "x".repeat(20000) })).rejects.toThrow("unavailable");
   });
@@ -355,18 +368,22 @@ describe("Code Mode research and artifacts", () => {
     // Account creation immediately starts a journal worker; let its initial
     // sync and projection settle before installing fixture rows.
     await vi.waitFor(async () => {
-      const state = await runtime.database.get<{ revision: number; projected_revision: number }>("SELECT revision,projected_revision FROM hv_journal_accounts WHERE account=?", account);
-      expect(state).toMatchObject({ revision: 0, projected_revision: 0 });
-      const sync = await runtime.database.all<{ updated_at: number | null; error: string | null }>("SELECT updated_at,error FROM hv_journal_sync WHERE account=?", account);
-      expect(sync).toHaveLength(3);
-      expect(sync.every((row) => row.updated_at !== null && row.error === null)).toBe(true);
+      await runtime.database.documents(async (tx) => {
+        const state = await journalAccount(tx, account);
+        expect(state.revision).toBe(0); expect(state.projected_revision).toBe(0);
+        const sync = await journalSyncs(tx, account);
+        expect(sync).toHaveLength(3);
+        expect(sync.every((row) => row.updated_at !== null && row.error === null)).toBe(true);
+      });
     });
-    await runtime.database.run("INSERT INTO hv_journal_accounts(account,projected_revision) VALUES (?,0) ON CONFLICT DO NOTHING", account);
-    for (const [id, time, net] of [["a", 100, "0.1"], ["b", 101, "0.2"]] as const) {
-      const trade = { id, status: "closed", symbol: "BTC", net, grossPnl: net, fees: "0", parts: ["oversized internals"] };
-      await runtime.database.run("INSERT INTO hv_journal_entries(account,id,kind,time,data) VALUES (?,?,'trade',?,?)", account, id, time, JSON.stringify(trade));
-    }
-    for (const stream of ["fill", "funding", "ledger"]) await runtime.database.run("INSERT INTO hv_journal_sync(account,stream,cursor,updated_at) VALUES (?,?,1000,1) ON CONFLICT DO NOTHING", account, stream);
+    await runtime.database.documents(async (tx) => {
+      for (const [id, time, net] of [["a", 100, "0.1"], ["b", 101, "0.2"]] as const) {
+        const trade = { id, status: "closed", symbol: "BTC", net, grossPnl: net, fees: "0", parts: ["oversized internals"] };
+        await putJournalEntry(tx, account, { id, kind: "trade", time, data: JSON.stringify(trade), balance: null, active: true, noteCount: 0 });
+      }
+      await flushJournalIndexes(tx);
+      for (const state of await journalSyncs(tx, account)) { state.cursor = 1000; state.updated_at = 1; state.error = null; }
+    });
     const result = await researchJournal(runtime.database, agentId, 0, 1000, 100);
     expect(result.performance.knownNetSum).toBe("0.3"); expect(result.coverage.complete).toBe(true);
     expect(JSON.stringify(result)).not.toContain("oversized internals");
@@ -374,7 +391,7 @@ describe("Code Mode research and artifacts", () => {
     expect(page.next).toEqual({ time: 101, id: "b" });
     expect((await researchJournal(runtime.database, agentId, 0, 1000, 1, page.next!)).trades[0]!.id).toBe("a");
     expect((await researchJournal(runtime.database, otherAgentId, 0, 1000, 100)).trades).toEqual([]);
-    await runtime.database.run("UPDATE hv_journal_sync SET error='offline' WHERE stream='funding'");
+    await runtime.database.documents(async (tx) => { (await journalSync(tx, account, "funding")).error = "offline"; });
     expect((await researchJournal(runtime.database, agentId, 0, 1000, 100)).performance.knownNetCount).toBe(0);
   });
 });

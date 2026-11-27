@@ -1,3 +1,4 @@
+import { memoryDocuments } from "./documents.js";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -57,8 +58,8 @@ describe("research publication tool contract", () => {
         expect(JSON.stringify(result)).toContain("publish_research does not accept title. Use summary for the short discovery summary and content for the standalone report; remove title.");
         expect(resolve).not.toHaveBeenCalled();
         expect(publish).not.toHaveBeenCalled();
-        expect(await fixture.db.get("SELECT count(*) AS count FROM hv_memories WHERE agent_id='agent'")).toEqual({ count: 0 });
-        expect(await fixture.db.get("SELECT count(*) AS count FROM hv_memory_operations WHERE agent_id='agent'")).toEqual({ count: 0 });
+        expect(await fixture.db.documents(async tx => ({count: (await tx.doc(memoryDocuments,"agent",null)).publications.length}))).toEqual({ count: 0 });
+        expect(await fixture.db.documents(async tx => ({count: Object.keys((await tx.doc(memoryDocuments,"agent",null)).operations).length}))).toEqual({ count: 0 });
       }
       // The targeted hint must not strip or accept other unknown fields.
       const unknown = await invoke({ ...report, analystNote: "Unsupported field" });
@@ -72,8 +73,8 @@ describe("research publication tool contract", () => {
       expect(result.content.filter((part) => part.type === "text").map((part) => part.text).join("\n")).toMatch(/"ref"\s*:\s*"m1"/);
       expect(resolve).toHaveBeenCalledOnce();
       expect(publish).toHaveBeenCalledExactlyOnceWith(fixture.analyst, expect.stringMatching(/^tool:/), report);
-      expect(await fixture.db.get("SELECT count(*) AS count FROM hv_memories WHERE agent_id='agent'")).toEqual({ count: 1 });
-      expect(await fixture.db.get("SELECT count(*) AS count FROM hv_memory_operations WHERE agent_id='agent'")).toEqual({ count: 1 });
+      expect(await fixture.db.documents(async tx => ({count: (await tx.doc(memoryDocuments,"agent",null)).publications.length}))).toEqual({ count: 1 });
+      expect(await fixture.db.documents(async tx => ({count: Object.keys((await tx.doc(memoryDocuments,"agent",null)).operations).length}))).toEqual({ count: 1 });
       expect(await memories.get("agent", "m1")).toMatchObject({ ...report, ref: "m1", kind: "research", producerSubagentId: "analyst" });
     } finally {
       try { await harness?.close(context); }

@@ -1,74 +1,58 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtemp, rm, utimes } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { defineDoc } from "@earendil-works/pi-durable";
+import { expect, it } from "vitest";
 import { openDatabase } from "./database.js";
+import { SharedDatabase } from "./shared-database.js";
+import { lockProfile } from "./profile-lock.js";
 
-describe("SQLite lifecycle", () => {
-  let directory: string;
-  let connections: DatabaseSync[];
-  const open = () => {
-    const database = openDatabase(join(directory, "profile", "test.sqlite"));
-    connections.push(database);
-    return database;
-  };
-  beforeEach(() => {
-    directory = mkdtempSync(join(tmpdir(), "hypervibes-db-"));
-    connections = [];
-  });
-  afterEach(() => {
-    for (const database of connections) {
-      if (database.isOpen) database.close();
-    }
-    rmSync(directory, { recursive: true, force: true });
-  });
+const value = defineDoc({ kind: "test.database", version: 1, scope: "session", initial: () => ({ count: 0 }), checkpointWhen: () => true });
 
-  it("creates a file with WAL, FULL durability and connection-local safety settings", () => {
-    const database = open();
-    expect(database.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum).toBe(2);
-    expect(database.prepare("PRAGMA journal_mode").get()?.journal_mode).toBe("wal");
-    expect(database.prepare("PRAGMA synchronous").get()?.synchronous).toBe(2);
-    expect(database.prepare("PRAGMA foreign_keys").get()?.foreign_keys).toBe(1);
-    expect(database.prepare("PRAGMA busy_timeout").get()?.timeout).toBe(5000);
-    expect(database.prepare("PRAGMA wal_autocheckpoint").get()?.wal_autocheckpoint).toBe(1000);
-    expect(database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all()).toEqual([]);
-  });
-
-  it("persists application data across close/reopen and configures every connection", () => {
-    const first = open();
-    first.exec("CREATE TABLE test_records (value TEXT NOT NULL) STRICT");
-    first.prepare("INSERT INTO test_records VALUES (?)").run("persisted");
-    const second = open();
-    expect(second.prepare("SELECT value FROM test_records").get()?.value).toBe("persisted");
-    expect(second.prepare("PRAGMA foreign_keys").get()?.foreign_keys).toBe(1);
-    expect(second.prepare("PRAGMA synchronous").get()?.synchronous).toBe(2);
-    first.close();
-    second.close();
-    expect(open().prepare("SELECT value FROM test_records").get()?.value).toBe("persisted");
-  });
-
-  it("does not rebuild an existing NONE profile on startup", () => {
-    const first = open();
-    first.exec("PRAGMA auto_vacuum=NONE; VACUUM; CREATE TABLE existing_data (value TEXT); INSERT INTO existing_data VALUES ('keep')");
-    first.close();
-    const restored = open();
-    expect(restored.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum).toBe(0);
-    expect(restored.prepare("SELECT value FROM existing_data").get()?.value).toBe("keep");
-  });
-
-  it("enforces foreign keys and supports rollback", () => {
-    const database = open();
-    database.exec(`
-      CREATE TABLE test_parent (id TEXT PRIMARY KEY) STRICT;
-      CREATE TABLE test_child (parent_id TEXT REFERENCES test_parent(id)) STRICT;
-    `);
-    expect(() => database.exec("INSERT INTO test_child VALUES ('missing')")).toThrow();
-    database.exec("BEGIN IMMEDIATE; INSERT INTO test_parent VALUES ('temporary'); ROLLBACK");
-    expect(database.prepare("SELECT * FROM test_parent").all()).toEqual([]);
-  });
-
-  it("rejects non-file-backed storage instead of silently losing WAL guarantees", () => {
-    expect(() => openDatabase(":memory:")).toThrow("file-backed SQLite WAL");
-  });
+it("creates nested paths and persists native documents across restart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "hv-native-database-"));
+  const path = join(directory, "profile", "test.sqlite");
+  let database = new SharedDatabase(openDatabase(path));
+  try {
+    await database.documents(async (tx) => { (await tx.doc(value)).count = 42; });
+    await database.close();
+    database = new SharedDatabase(openDatabase(path));
+    expect(await database.documents(async (tx) => (await tx.doc(value)).count)).toBe(42);
+  } finally { await database.close(); await rm(directory, { recursive: true, force: true }); }
 });
+
+it("keeps exclusive profile ownership until release", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "hv-native-lock-"));
+  const path = join(directory, "test.sqlite");
+  const connection = await openDatabase(path);
+  const unexpected = (error: Error) => { throw error; };
+  let release: (() => Promise<void>) | undefined;
+  try {
+    release = await lockProfile(path, unexpected);
+    await expect(lockProfile(path, unexpected)).rejects.toThrow();
+    await release(); release = undefined;
+    release = await lockProfile(path, unexpected);
+  } finally { await release?.(); await connection.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+it("recovers an expired profile lock left by a crashed process", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "hv-native-crash-lock-"));
+  const path = join(directory, "test.sqlite");
+  let release: (() => Promise<void>) | undefined;
+  try {
+    const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+      import { openDatabase } from './src/db/database.ts';
+      import { lockProfile } from './src/db/profile-lock.ts';
+      await openDatabase(${JSON.stringify(path)});
+      await lockProfile(${JSON.stringify(path)}, (error) => { throw error; });
+      process.kill(process.pid, 'SIGKILL');
+    `], { cwd: process.cwd(), encoding: "utf8", timeout: 15_000 });
+    expect(child.error).toBeUndefined();
+    expect(child.signal, child.stderr).toBe("SIGKILL");
+    // Model the documented 30-second lease expiry without delaying the suite.
+    const expired = new Date(Date.now() - 60_000);
+    await utimes(`${path}.lock`, expired, expired);
+    release = await lockProfile(path, (error) => { throw error; });
+  } finally { await release?.(); await rm(directory, { recursive: true, force: true }); }
+}, 20_000);

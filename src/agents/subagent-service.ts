@@ -1,13 +1,17 @@
 import type { NotificationService } from "../notifications/notification-service.js";
-import type { SqliteExecutor } from "@earendil-works/pi-durable/storage/sqlite";
-import { BACKGROUND_CONTEXT as context, withAbortSignal } from "@earendil-works/chord/context";
+import type { Tx } from "@earendil-works/pi-durable";
+import { readWorkerDashboardRuns, readWorkerRootPage, readActiveSubagentRuns, readRecoverableSubagentRuns, readSubagentChildRuns, readWorkerRuns, readWorkerPendingRequests, getSubagentRunByRequest, getWorkerRequestByEvent, AgentRunLifecycleDoc, readSubagentDefinitions, readSubagentRuns, readWorkerRequests, putSubagentDefinition, putSubagentRun, putWorkerRequest, SubagentDefinitionDoc, SubagentRunDoc, WorkerRequestDoc } from "./subagent-documents.js";
+import { memoryDocuments } from "../memory/documents.js";
+import { listAgents } from "../db/agent-schema.js";
+import { copyDocumentValue } from "../db/document-value.js";
+import { admitWorkerTask } from "./worker-admission.js";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { getSupportedThinkingLevels, type Models } from "@earendil-works/pi-ai/models";
-import { ConversationBusy, defineDoc, defineDocFamily, InboxDoc, LiveDoc, type AgentChange, type Conversation, type ConversationId, type TaskId, type Cursor, type EntryRecord, type Extension, type Harness, type ModelRef } from "@earendil-works/pi-durable";
-import { and, asc, count, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { ConversationBusy, InboxDoc, LiveDoc, type AgentChange, type Conversation, type ConversationId, type TaskId, type Cursor, type EntryRecord, type Extension, type Harness, type ModelRef } from "@earendil-works/pi-durable";
 import { randomUUID } from "node:crypto";
 import { agentExecutable, assertAgentExecutable } from "./agent-enablement.js";
-import { cancelTaskScope } from "./cancel-task-scope.js";
-import type { AgentRow } from "../db/agent-schema.js";import { hvSubagents, hvSubagentRuns, hvWorkerRequests, type SubagentRow, type SubagentRun, type WorkerRequest } from "../db/subagent-schema.js";
+import type { AgentRow } from "../db/agent-schema.js";
+import type { SubagentRow, SubagentRun, WorkerRequest } from "../db/subagent-schema.js";
 import type { ApplicationDatabase, SharedDatabase } from "../db/shared-database.js";
 import type { FastifyBaseLogger } from "fastify";
 import type { ProviderService } from "../providers/provider-service.js";
@@ -20,9 +24,7 @@ import { executionWarnings, type ExecutionWarning } from "./execution-warnings.j
 import { toolActivity, type ToolActivity } from "../research/tool-activity.js";
 import type { ExecutionContextService } from "./execution-context.js";
 import type { RunContext } from "./execution-context-contracts.js";
-import { chartToolNames } from "../charts/contracts.js";
 import { configurationToolNames } from "./configuration-contracts.js";
-import { documentationToolNames } from "../documentation/contracts.js";
 import { bodyHash, canonical } from "../canonical.js";
 import { subagentTemplate } from "./subagent-templates.js";
 import { workerTriggers, type WorkerRequestPayload, type WorkerTriggers } from "./worker-triggers.js";
@@ -30,54 +32,22 @@ import { insertDefaultSubagents } from "./default-subagents.js";
 import { requestBatch, inboxAssignment } from "./worker-inbox.js";
 import { inspectRun, listRuns } from "./run-inspection.js";
 import { assertActiveActor, type MemoryActor } from "../memory/operations.js";
-import { assignment, defaultMainInstructions, mainToolNames, nextCandleRun, normalizeDelegationTools, subagentInput, type AssignmentSettings } from "./subagent-input.js";
+import { assignment, defaultMainInstructions, mainToolNames, nextCandleRun, subagentInput, type AssignmentSettings } from "./subagent-input.js";
 import { timeGuidanceExtension } from "./time-guidance.js";
 import { BackgroundTaskService } from "./background-task-service.js";
 
 interface Binding extends SubagentExtension { harness: Harness; main: Conversation; hyperliquid: Extension; capabilities: readonly Extension[]; orchestratorInsights: Extension; userId: string }
-export interface SubagentHost { owned(userId: string, id: string): Promise<AgentRow>; models(userId: string): Promise<Models>; changed(id: string): void; signal(id: string): AbortSignal; recoverParkedMain?(agentId: string): Promise<void> }
+export interface SubagentHost { owned(userId: string, id: string): Promise<AgentRow>; models(userId: string): Promise<Models>; changed(id: string): void; signal(id: string): AbortSignal }
 export type BackgroundRunSummary = Pick<SubagentRun, "id" | "agentId" | "subagentId" | "status" | "phase" | "childLabel" | "instrument" | "result">;
 /** Full run detail: snapshotted configuration plus the complete transcript. */
 export interface RunDetail { definition: SubagentRow; run: SubagentRun; entries: EntryRecord[]; prior: EntryRecord[]; tools?: ToolActivity[]; context?: RunContext; warnings?: ExecutionWarning[]; publications?: { ref: string; kind: string; summary: string }[]; discussion?: RunDiscussion; discussionUnavailable?: string; children?: { run: BackgroundRunSummary; publicationCount: number }[]; parent?: { id: string; label: string } }
 const active = ["queued", "running"] as const;
-const parkedRunReason = "Automatic recovery stopped after repeated interruptions. Existing exchange orders were not cancelled. Inspect account/order state before starting a new assignment.";
-/** A public, durable cancellation intent. Never clear it before all work drains. */
-export const ParkedRunRecovery = defineDocFamily<{ pending: boolean; done: boolean; conversationId: number | null }, null>({
-  kind: "hv.parked-run-recovery", version: 1, family: true, scope: "conversation", history: "latest", fork: "initial",
-  initial: () => ({ pending: false, done: false, conversationId: null }), checkpointWhen: () => false,
-});
-
-/** Drizzle and Durable can wrap native SQLite errors in a cause. */
-function sqliteFailure(error: unknown, seen = new Set<unknown>()): boolean {
-  if (!error || typeof error !== "object" || seen.has(error)) return false;
-  seen.add(error);
-  const code: unknown = Reflect.get(error, "code");
-  return (typeof code === "string" && code.startsWith("ERR_SQLITE_"))
-    || sqliteFailure(Reflect.get(error, "cause"), seen)
-    || (error instanceof AggregateError && error.errors.some((item: unknown) => sqliteFailure(item, seen)));
+function isActive(run: SubagentRun) { return run.status === "queued" || run.status === "running"; }
+function occupiesSlot(run: SubagentRun) { return isActive(run) && (run.phase === "executing" || run.phase === "settled"); }
+function requestPriority(request: WorkerRequest) { return request.payload.intent === "account_event" ? 0 : request.payload.intent === "operator_trade" ? 1 : 2; }
+function newRun(input: Pick<SubagentRun, "id" | "agentId" | "subagentId" | "requestId" | "source" | "task" | "config" | "createdAt"> & Partial<SubagentRun>): SubagentRun {
+  return { parentRunId: null, childLabel: null, instrument: null, startHash: null, status: "queued", phase: "queued", deadlineAt: null, deliveredAt: null, taskId: null, conversationId: null, result: "", finishedAt: null, reportedAt: null, ...input };
 }
-
-// Public Durable document: an idempotent, schema-free upgrade marker. Once
-// applied, an explicit later tool deselection survives subsequent restarts.
-export const MarketSnapshotUpgradeDoc = defineDoc<{ applied: boolean }>({
-  kind: "hv.market-snapshot-upgrade", version: 1, scope: "conversation", history: "latest", fork: "initial",
-  initial: () => ({ applied: false }), checkpointWhen: () => false,
-});
-
-export const ChartToolsUpgradeDoc = defineDoc<{ applied: boolean }>({
-  kind: "hv.chart-tools-upgrade", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ applied: false }), checkpointWhen: () => false,
-});
-
-export const DocumentationToolsUpgradeDoc = defineDoc<{ applied: boolean }>({
-  kind: "hv.documentation-tools-upgrade", version: 1, scope: "conversation", history: "latest", fork: "initial",
-  initial: () => ({ applied: false }), checkpointWhen: () => false,
-});
-
-export const NotificationToolsUpgradeDoc = defineDoc<{ applied: boolean }>({
-  kind: "hv.notification-tools-upgrade", version: 1, scope: "conversation", history: "latest", fork: "initial",
-  initial: () => ({ applied: false }), checkpointWhen: () => false,
-});
-
 /** Definitions and run intents belong to the app; Durable owns execution and reporting. */
 export class SubagentService {
   readonly background: BackgroundTaskService;
@@ -123,65 +93,29 @@ export class SubagentService {
   async bind(agent: AgentRow, harness: Harness, main: Conversation, hyperliquid: Extension, execution: SubagentExtension, capabilities: readonly Extension[], orchestratorInsights: Extension) {
     const resolved = await main.agent(context);
     const now = Date.now();
-    await this.db.insert(hvSubagents).values({
-      id: `main:${agent.id}`, agentId: agent.id, kind: "orchestrator", name: "Orchestrator", description: "Main conversation", instructions: defaultMainInstructions,
-      provider: resolved.model!.provider, modelId: resolved.model!.modelId, thinkingLevel: resolved.thinkingLevel ?? "", tools: mainToolNames, conversationId: main.id, createdAt: now, updatedAt: now,
-    }).onConflictDoUpdate({ target: hvSubagents.id, set: { conversationId: main.id } }).run();
+    await this.db.documents(async (tx) => {
+      const saved = (await tx.doc(SubagentDefinitionDoc, `main:${agent.id}`, null)).value;
+      await putSubagentDefinition(tx, saved ? { ...saved, conversationId: main.id } : {
+        id: `main:${agent.id}`, agentId: agent.id, kind: "orchestrator", name: "Orchestrator", description: "Main conversation", instructions: defaultMainInstructions,
+        provider: resolved.model!.provider, modelId: resolved.model!.modelId, thinkingLevel: resolved.thinkingLevel ?? "", tools: mainToolNames, conversationId: main.id, createdAt: now, updatedAt: now,
+        enabled: true, archived: false, delegatable: true, persistent: false, triggers: workerTriggers(undefined), templateOrigin: null,
+        schedule: "", delaySeconds: 1, nextRunAt: null, completion: "wake", timeoutSeconds: 900,
+      });
+    });
     const binding = { harness, main, hyperliquid, capabilities, orchestratorInsights, ...execution, userId: agent.userId };
-    // Normalize saved selections at startup; historical run snapshots stay immutable.
-    for (const saved of await this.db.select().from(hvSubagents).where(eq(hvSubagents.agentId, agent.id)).all()) {
-      const tools = normalizeDelegationTools(saved.kind === "orchestrator" ? [...new Set([...saved.tools, ...configurationToolNames])] : saved.tools);
-      if (canonical(tools) !== canonical(saved.tools)) await this.db.update(hvSubagents).set({ tools, updatedAt: now }).where(eq(hvSubagents.id, saved.id)).run();
-    }
-    const row = (await this.db.select().from(hvSubagents).where(and(eq(hvSubagents.agentId, agent.id), eq(hvSubagents.kind, "orchestrator"))).get())!;
-    const upgraded = await main.commit(async (tx) => (await tx.doc(MarketSnapshotUpgradeDoc, main.id)).applied, context);
-    if (!upgraded) {
-      if (!row.tools.includes("get_market_snapshot")) {
-        row.tools = [...row.tools, "get_market_snapshot"];
-        await this.db.update(hvSubagents).set({ tools: row.tools, updatedAt: now }).where(eq(hvSubagents.id, row.id)).run();
-      }
-      // Separate commits avoid nesting the shared database queue. A crash before
-      // the marker simply retries the idempotent append on the next startup.
-      await main.commit(async (tx) => { (await tx.doc(MarketSnapshotUpgradeDoc, main.id)).applied = true; }, context);
-    }
-    if (!await main.commit(async (tx) => (await tx.doc(ChartToolsUpgradeDoc, main.id)).applied, context)) {
-      row.tools = [...new Set([...row.tools, ...chartToolNames])];
-      await this.db.update(hvSubagents).set({ tools: row.tools, updatedAt: now }).where(eq(hvSubagents.id, row.id)).run();
-      await main.commit(async (tx) => { (await tx.doc(ChartToolsUpgradeDoc, main.id)).applied = true; }, context);
-    }
-    if (!await main.commit(async (tx) => (await tx.doc(DocumentationToolsUpgradeDoc, main.id)).applied, context)) {
-      row.tools = [...new Set([...row.tools, ...documentationToolNames])];
-      await this.db.update(hvSubagents).set({ tools: row.tools, updatedAt: now }).where(eq(hvSubagents.id, row.id)).run();
-      await main.commit(async (tx) => { (await tx.doc(DocumentationToolsUpgradeDoc, main.id)).applied = true; }, context);
-    }
-    if (!await main.commit(async (tx) => (await tx.doc(NotificationToolsUpgradeDoc, main.id)).applied, context)) {
-      // Upgrade only the existing root and bundled review workers. Keep every
-      // other choice, including later explicit notification deselections.
-      const definitions = await this.db.select().from(hvSubagents).where(eq(hvSubagents.agentId, agent.id)).all();
-      for (const saved of definitions) {
-        if (saved.kind !== "orchestrator" && saved.templateOrigin?.id !== "basic-review") continue;
-        if (!saved.tools.includes("send_notification")) {
-          const tools = [...saved.tools, "send_notification"];
-          await this.db.update(hvSubagents).set({ tools, updatedAt: now }).where(eq(hvSubagents.id, saved.id)).run();
-          if (saved.id === row.id) row.tools = tools;
-        }
-      }
-      // Do not nest application SQL inside Durable's commit queue. Repeating
-      // the append after a crash is safe until the marker commits.
-      await main.commit(async (tx) => { (await tx.doc(NotificationToolsUpgradeDoc, main.id)).applied = true; }, context);
-    }
+    // Reopening must preserve the saved tool selection, including deselections.
+    const row = (await this.readDefinitions(agent.id)).find((item) => item.kind === "orchestrator")!;
     await this.applyMain(binding, row);
-    await this.recoverParkedRuns(agent.id, binding, true);
     // Mark expired children's pending generations/tools before *any* scheduler
     // resumes. abortTask only marks while paused; unlike conversation.abort it
     // does not enable scheduling. The runner then records/reports the timeout.
-    const interrupted = await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agent.id), inArray(hvSubagentRuns.status, active))).all();
+    const interrupted = (await this.readRuns(agent.id)).filter((run) => active.includes(run.status as typeof active[number]));
     // An active settled phase is a committed cancellation intent. Recover it
     // before resume: a crash may precede Durable's separate abort commit.
     const stoppingParents = new Set(interrupted.filter((run) => run.phase === "settled" && run.parentRunId === null).map((run) => run.id));
     const stopping = interrupted.filter((run) => run.phase === "settled" || (run.parentRunId !== null && stoppingParents.has(run.parentRunId)));
     if (stopping.length) {
-      await this.db.update(hvSubagentRuns).set({ phase: "settled" }).where(inArray(hvSubagentRuns.id, stopping.map((run) => run.id))).run();
+      await this.db.documents(async (tx) => { for (const run of stopping) await putSubagentRun(tx, { ...run, phase: "settled" }); });
       for (const run of stopping) {
         const taskId = run.taskId ?? await main.commit(async (tx) => (await tx.doc(RunReceipt, main.id, run.id, null)).taskId, context);
         if (taskId !== null) await harness.abortTask(taskId as RunnerId, context);
@@ -198,16 +132,21 @@ export class SubagentService {
   async stopAgent(agentId: string) {
     this.stoppedAgents.add(agentId);
     await this.pending.get(agentId);
-    await this.db.update(hvSubagents).set({ enabled: false, nextRunAt: null }).where(and(eq(hvSubagents.agentId, agentId), eq(hvSubagents.kind, "worker"))).run();
+    await this.db.documents(async (tx) => {
+      for (const row of await readSubagentDefinitions(tx, agentId)) if (row.kind === "worker") await putSubagentDefinition(tx, { ...row, enabled: false, nextRunAt: null });
+    });
   }
   /** Clear application queues without changing each worker's configured enablement. */
   async discardPending(agentId: string) {
     const now = Date.now();
-    const affected = await this.database.appTransaction(async (db, tx) => {
-      const discarded = await db.update(hvWorkerRequests).set({ discardedReason: "Agent disabled; request will not replay" }).where(and(eq(hvWorkerRequests.agentId, agentId), isNull(hvWorkerRequests.runId), isNull(hvWorkerRequests.discardedReason))).returning().all();
-      for (const request of discarded) await this.requestWarningTx(tx, request, request.discardedReason!);
-      const definitions = await db.select().from(hvSubagents).where(and(eq(hvSubagents.agentId, agentId), eq(hvSubagents.kind, "worker"))).all();
-      for (const row of definitions) await db.update(hvSubagents).set({ nextRunAt: row.enabled && !row.archived ? nextCandleRun(now, row.schedule, row.delaySeconds) : null }).where(eq(hvSubagents.id, row.id)).run();
+    const affected = await this.database.documents(async (tx) => {
+      const discarded = (await readWorkerRequests(tx, agentId)).filter((row) => row.runId === null && row.discardedReason === null);
+      for (const request of discarded) {
+        request.discardedReason = "Agent disabled; request will not replay";
+        await putWorkerRequest(tx, request);
+        await this.requestWarningTx(tx, request, request.discardedReason);
+      }
+      for (const row of await readSubagentDefinitions(tx, agentId)) if (row.kind === "worker") await putSubagentDefinition(tx, { ...row, nextRunAt: row.enabled && !row.archived ? nextCandleRun(now, row.schedule, row.delaySeconds) : null });
       return [...new Set(discarded.map((row) => row.subagentId))];
     });
     for (const id of affected) this.historyChanged(agentId, id);
@@ -220,8 +159,12 @@ export class SubagentService {
   /** Only claim cancellation after the harness has confirmed its ownership tree is idle. */
   async cancelOutstanding(agentId: string) {
     const now = Date.now();
-    const cancelled = await this.db.update(hvSubagentRuns).set({ status: "cancelled", phase: "settled", result: "Agent disabled. Existing exchange orders and positions were not changed.", finishedAt: now, reportedAt: now }).where(and(eq(hvSubagentRuns.agentId, agentId), inArray(hvSubagentRuns.status, active))).returning({ id: hvSubagentRuns.subagentId }).all();
-    for (const id of new Set(cancelled.map((row) => row.id))) this.historyChanged(agentId, id);
+    const cancelled = await this.db.documents(async (tx) => {
+      const runs = (await readSubagentRuns(tx, agentId)).filter((run) => active.includes(run.status as typeof active[number]));
+      for (const run of runs) await putSubagentRun(tx, { ...run, status: "cancelled", phase: "settled", result: "Agent disabled. Existing exchange orders and positions were not changed.", finishedAt: now, reportedAt: now });
+      return runs;
+    });
+    for (const id of new Set(cancelled.map((row) => row.subagentId))) this.historyChanged(agentId, id);
   }
   async execute<T>(id: string, action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     return this.serial(id, async () => { await assertAgentExecutable(this.database, id); return action(); }, signal);
@@ -256,50 +199,48 @@ export class SubagentService {
     const available = [...(binding.hyperliquid.tools ?? []), ...(binding.extension.tools ?? []), ...binding.capabilities.flatMap((extension) => extension.tools ?? [])];
     await binding.main.configure({ model: { provider: row.provider, modelId: row.modelId }, thinkingLevel: this.thinking(row.thinkingLevel), extensions: [timeGuidanceExtension, binding.hyperliquid, binding.extension, ...binding.capabilities.filter((extension) => extension.tools?.some((tool) => row.tools.includes(tool.name))), binding.orchestratorInsights], tools: available.filter((tool) => row.tools.includes(tool.name)), modelTools: null, instructions: row.instructions }, context);
   }
+  private readDefinitions(agentId: string) { return this.db.documents((tx) => readSubagentDefinitions(tx, agentId)); }
+  private readRuns(agentId: string) { return this.db.documents((tx) => readSubagentRuns(tx, agentId)); }
+  private async updateDefinition(agentId: string, id: string, patch: Partial<SubagentRow>): Promise<SubagentRow> {
+    return this.db.documents(async (tx) => {
+      const current = (await tx.doc(SubagentDefinitionDoc, id, null)).value;
+      if (!current || current.agentId !== agentId) throw new AgentError("Subagent not found", 404);
+      const row = { ...current, ...patch };
+      await putSubagentDefinition(tx, row);
+      return copyDocumentValue(row);
+    });
+  }
   async list(userId: string, agentId: string): Promise<SubagentRow[]> {
     await this.host.owned(userId, agentId);
-    return this.db.select().from(hvSubagents).where(eq(hvSubagents.agentId, agentId)).orderBy(asc(hvSubagents.kind), asc(hvSubagents.createdAt), asc(hvSubagents.id)).all();
+    return (await this.readDefinitions(agentId)).sort((a, b) => a.kind.localeCompare(b.kind) || a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   }
   async dashboard(userId: string, agentId: string) {
     await this.host.owned(userId, agentId);
-    return this.database.appTransaction(async (db) => {
-      const definitions = await db.select({ id: hvSubagents.id, name: hvSubagents.name, enabled: hvSubagents.enabled, schedule: hvSubagents.schedule, nextRunAt: hvSubagents.nextRunAt }).from(hvSubagents).where(and(eq(hvSubagents.agentId, agentId), eq(hvSubagents.kind, "worker"), eq(hvSubagents.archived, false))).orderBy(asc(hvSubagents.createdAt), asc(hvSubagents.id)).all();
-      const summaries = [];
-      for (const definition of definitions) {
-        const { id, status, createdAt, result } = hvSubagentRuns;
-        const runs = await db.select({ id, status, createdAt, result: sql<string>`substr(${result}, 1, 240)` }).from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.subagentId, definition.id), isNull(hvSubagentRuns.parentRunId))).orderBy(desc(createdAt), desc(id)).limit(1).all();
-        if (runs[0]?.status === "running" || runs[0]?.status === "queued") {
-          const previous = await db.select({ id, status, createdAt, result: sql<string>`substr(${result}, 1, 240)` }).from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.subagentId, definition.id), isNull(hvSubagentRuns.parentRunId), sql`${status} not in ('running', 'queued')`)).orderBy(desc(createdAt), desc(id)).limit(1).all();
-          runs.push(...previous);
-        }
-        summaries.push({ ...definition, runs });
-      }
-      return summaries;
+    return this.database.documents(async (tx) => {
+      const definitions = (await readSubagentDefinitions(tx, agentId)).filter((row) => row.kind === "worker" && !row.archived).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+      return Promise.all(definitions.map(async ({ id, name, enabled, schedule, nextRunAt }) => {
+        const selected = await readWorkerDashboardRuns(tx, id);
+        return { id, name, enabled, schedule, nextRunAt, runs: selected.map(({ id, status, createdAt, result }) => ({ id, status, createdAt, result: result.slice(0, 240) })) };
+      }));
     });
   }
   async detail(userId: string, agentId: string, id: string) {
     await this.host.owned(userId, agentId);
     const definition = await this.definition(agentId, id);
-    const filter = and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.subagentId, id), isNull(hvSubagentRuns.parentRunId));
-    const { runs, pagination } = await this.database.appTransaction(async (db) => {
-      const total = (await db.select({ total: count() }).from(hvSubagentRuns).where(filter).get())!.total;
-      const runs = await db.select().from(hvSubagentRuns).where(filter).orderBy(desc(hvSubagentRuns.createdAt), desc(hvSubagentRuns.id)).limit(runHistoryPageSize).all();
-      return { runs, pagination: runPagination(total) };
+    return this.database.documents(async (tx) => {
+      const history = await readWorkerRootPage(tx, id, 1, runHistoryPageSize);
+      const workers = (await readSubagentDefinitions(tx, agentId)).filter((worker) => worker.kind === "worker" && (!worker.archived || [...definition.triggers.researchSources, ...definition.triggers.workerDelegates].includes(worker.id))).map(({ id, name, archived, tools }) => ({ id, name, archived, tools }));
+      return { definition, runs: history.rows, pagination: runPagination(history.total), schedulerError: this.schedulerError, workers };
     });
-    return { definition, runs, pagination, schedulerError: this.schedulerError, workers: (await this.db.select({ id: hvSubagents.id, name: hvSubagents.name, archived: hvSubagents.archived, tools: hvSubagents.tools }).from(hvSubagents).where(and(eq(hvSubagents.agentId, agentId), eq(hvSubagents.kind, "worker"))).all()).filter((worker) => !worker.archived || [...definition.triggers.researchSources, ...definition.triggers.workerDelegates].includes(worker.id)) };
   }
   async history(userId: string, agentId: string, id: string, page = 1): Promise<RunHistory> {
     if (!Number.isSafeInteger(page) || page < 1) throw new AgentError("Invalid history page");
     await this.host.owned(userId, agentId);
     const definition = await this.definition(agentId, id);
-    const filter = and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.subagentId, id), isNull(hvSubagentRuns.parentRunId));
-    return this.database.appTransaction(async (db) => {
-      const total = (await db.select({ total: count() }).from(hvSubagentRuns).where(filter).get())!.total;
-      const pagination = runPagination(total, page);
-      // Only prompt previews are streamed; full prompts/results/configuration
-      // belong on run details. Keep 50 valid, large assignments below the SSE cap.
-      const { id: runId, subagentId, source, task, status, createdAt, parentRunId, childLabel, instrument, phase, deadlineAt, deliveredAt } = hvSubagentRuns;
-      const runs = await db.select({ id: runId, subagentId, source, task: sql<string>`substr(${task}, 1, 512)`, status, createdAt, parentRunId, childLabel, instrument, phase, deadlineAt, deliveredAt }).from(hvSubagentRuns).where(filter).orderBy(desc(createdAt), desc(runId)).limit(runHistoryPageSize).offset((pagination.page - 1) * runHistoryPageSize).all();
+    return this.database.documents(async (tx) => {
+      const history = (await readSubagentRuns(tx, agentId)).filter((run) => run.subagentId === id && run.parentRunId === null).sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
+      const pagination = runPagination(history.length, page);
+      const runs = history.slice((pagination.page - 1) * runHistoryPageSize, pagination.page * runHistoryPageSize).map(({ id, subagentId, source, task, status, createdAt, parentRunId, childLabel, instrument, phase, deadlineAt, deliveredAt }) => ({ id, subagentId, source, task: task.slice(0, 512), status, createdAt, parentRunId, childLabel, instrument, phase, deadlineAt, deliveredAt }));
       return { runs, pagination, schedulerError: this.schedulerError, schedule: { nextRunAt: definition.enabled && !definition.archived ? definition.nextRunAt : null, updatedAt: definition.updatedAt } };
     });
   }
@@ -364,10 +305,10 @@ export class SubagentService {
   async runDetail(userId: string, agentId: string, id: string, runId: string): Promise<RunDetail> {
     await this.host.owned(userId, agentId);
     const definition = await this.definition(agentId, id);
-    const run = await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.id, runId), eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.subagentId, id))).get();
+    const run = (await this.readRuns(agentId)).find((row) => row.id === runId && row.subagentId === id);
     if (!run) throw new AgentError("Assignment not found", 404);
     const entries: EntryRecord[] = [], prior: EntryRecord[] = [];
-    const laterRuns = run.conversationId === null ? [] : await this.db.select({ id: hvSubagentRuns.id }).from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.conversationId, run.conversationId), sql`(${hvSubagentRuns.createdAt}, ${hvSubagentRuns.id}) > (${run.createdAt}, ${run.id})`)).all();
+    const laterRuns = run.conversationId === null ? [] : (await this.database.documents((tx) => readWorkerRuns(tx, id))).filter((row) => row.conversationId === run.conversationId && (row.createdAt > run.createdAt || (row.createdAt === run.createdAt && row.id > run.id)));
     if (run.conversationId !== null) {
       const child = await this.binding(agentId).harness.conversation(run.conversationId as ConversationId, context);
       if (!child) throw new AgentError("Assignment conversation is unavailable", 503);
@@ -396,12 +337,12 @@ export class SubagentService {
       }, context);
     }
     const live = run.conversationId !== null && (run.status === "running" || run.status === "queued") ? await this.binding(agentId).harness.snapshot(LiveDoc, run.conversationId as ConversationId, context) : undefined;
-    const publications = await this.database.all<{ ref: string; kind: string; summary: string }>("SELECT 'm'||number AS ref,kind,summary FROM hv_memories WHERE agent_id=? AND source_run_id=? ORDER BY number DESC LIMIT 50", agentId, run.id);
+    const publications = await this.database.documents(async (tx) => copyDocumentValue((await tx.doc(memoryDocuments, agentId, null)).publications.filter((publication) => publication.source_run_id === run.id).sort((a, b) => b.number - a.number).slice(0, 50).map(({ number, kind, summary }) => ({ ref: `m${number}`, kind, summary }))));
     const binding = this.binding(agentId);
     const discussion = await readRunDiscussion(binding.harness, binding.main, run);
     // Keep parent snapshots bounded: child configuration, assignments and full
     // results belong on the linked child page, not in every parent SSE frame.
-    const children = await Promise.all((await this.childRuns(agentId, run.id)).map(async ({ id, agentId, subagentId, status, phase, childLabel, instrument, result }) => ({ run: { id, agentId, subagentId, status, phase, childLabel, instrument, result: result.slice(0, 2000) }, publicationCount: (await this.database.get<{ total: number }>("SELECT count(*) AS total FROM hv_memories WHERE agent_id=? AND source_run_id=?", agentId, id))!.total })));
+    const children = await Promise.all((await this.childRuns(agentId, run.id)).map(async ({ id, agentId, subagentId, status, phase, childLabel, instrument, result }) => ({ run: { id, agentId, subagentId, status, phase, childLabel, instrument, result: result.slice(0, 2000) }, publicationCount: await this.database.documents(async (tx) => (await tx.doc(memoryDocuments, agentId, null)).publications.filter((publication) => publication.source_run_id === id).length) })));
     const parent = run.parentRunId ? await this.internalRun(agentId, run.parentRunId) : undefined;
     return { definition, run, entries, prior, tools: toolActivity(entries, live), warnings: executionWarnings(entries), context: await this.execution.runContext(agentId, run), publications, children, ...(parent ? { parent: { id: parent.id, label: parent.config.name } } : {}), ...discussion };
   }
@@ -524,7 +465,7 @@ export class SubagentService {
     }
   }
   private async definition(agentId: string, id: string) {
-    const row = await this.db.select().from(hvSubagents).where(and(eq(hvSubagents.id, id), eq(hvSubagents.agentId, agentId))).get();
+    const row = (await this.readDefinitions(agentId)).find((row) => row.id === id);
     if (!row) throw new AgentError("Subagent not found", 404); return row;
   }
   async importDefaults(userId: string, agentId: string, creationId: string) {
@@ -534,7 +475,7 @@ export class SubagentService {
       const main = (await this.list(userId, agentId)).find((row) => row.kind === "orchestrator");
       if (!main) throw new AgentError("Initialize the Agent before importing default sub-agents", 409);
       await this.validateModel(userId, main, main.thinkingLevel);
-      const rows = await this.database.appTransaction((db) => insertDefaultSubagents(db, agentId, creationId, main));
+      const rows = await this.database.documents((tx) => insertDefaultSubagents(tx, agentId, creationId, main));
       this.dashboardChanged(agentId);
       return rows;
     });
@@ -549,10 +490,14 @@ export class SubagentService {
       const templateOrigin = template ? { id: template.id, version: template.version, hash: bodyHash(canonical(template)) } : null;
       if (template && input.enabled) throw new AgentError("Template creation is paused by default; enable it explicitly after reviewing the saved copy.");
       const id = `worker:${creationId}`;
-      const existing = await this.db.select().from(hvSubagents).where(eq(hvSubagents.id, id)).get();
-      if (existing) { if (existing.agentId !== agentId || canonical(existing.templateOrigin) !== canonical(templateOrigin) || Object.entries(input).some(([key, value]) => JSON.stringify(Reflect.get(existing, key)) !== JSON.stringify(value))) throw new AgentError("Creation request was already used with different settings.", 409); return existing; }
-      const now = Date.now();
-      const row = (await this.db.insert(hvSubagents).values({ ...input, templateOrigin, id, agentId, kind: "worker", nextRunAt: input.enabled ? nextCandleRun(now, input.schedule, input.delaySeconds) : null, createdAt: now, updatedAt: now }).returning().all())[0]!;
+      const row = await this.db.documents(async (tx) => {
+        const existing = (await tx.doc(SubagentDefinitionDoc, id, null)).value;
+        if (existing) { if (existing.agentId !== agentId || canonical(existing.templateOrigin) !== canonical(templateOrigin) || Object.entries(input).some(([key, value]) => JSON.stringify(Reflect.get(existing, key)) !== JSON.stringify(value))) throw new AgentError("Creation request was already used with different settings.", 409); return copyDocumentValue(existing); }
+        const now = Date.now();
+        const created: SubagentRow = { ...input, triggers: workerTriggers(input.triggers), templateOrigin, id, agentId, kind: "worker", archived: false, conversationId: null, nextRunAt: input.enabled ? nextCandleRun(now, input.schedule, input.delaySeconds) : null, createdAt: now, updatedAt: now };
+        await putSubagentDefinition(tx, created);
+        return created;
+      });
       this.dashboardChanged(agentId);
       return row;
     }).catch((error: unknown) => {
@@ -574,7 +519,7 @@ export class SubagentService {
   }
   private async authorizeConfiguration(agentId: string, actor: MemoryActor, capability: "update_agent_configuration" | "create_worker" | "archive_worker") {
     if (actor.agentId !== agentId || actor.runId !== null || actor.subagentId !== `main:${agentId}` || actor.conversationId !== this.binding(agentId).main.id || actor.toolTaskId === null) throw new AgentError("Only this Agent's active root orchestrator can change configuration", 403);
-    await this.database.transaction(async (tx) => {
+    await this.database.documents(async (tx) => {
       await assertActiveActor(tx, actor);
       await this.execution.authorize(tx, actor, capability);
     });
@@ -637,7 +582,7 @@ export class SubagentService {
         // their frozen config/context, but persistence also owns a shared child
         // conversation pointer and cannot change until the assignment drains.
         const frozenEdit = actor && input.persistent === current.persistent;
-        if (!pausing && !editingInstructions && !frozenEdit && await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.subagentId, id), inArray(hvSubagentRuns.status, active))).get()) throw new AgentError("Stop or finish the active assignment before editing this worker.", 409);
+        if (!pausing && !editingInstructions && !frozenEdit && (await this.readRuns(agentId)).some((run) => run.subagentId === id && active.includes(run.status as typeof active[number]))) throw new AgentError("Stop or finish the active assignment before editing this worker.", 409);
       }
       const now = Math.max(Date.now(), current.updatedAt + 1);
       const contextSettings = {
@@ -654,7 +599,7 @@ export class SubagentService {
         : "schedule" in patch ? scheduleSettings
         : "enabled" in patch ? { enabled: input.enabled, nextRunAt: input.enabled === current.enabled ? current.nextRunAt : input.enabled ? nextCandleRun(now, input.schedule, input.delaySeconds) : null }
         : contextSettings;
-      const row = (await this.db.update(hvSubagents).set({ ...changes, ...(current.kind === "orchestrator" ? { tools: input.tools } : {}), updatedAt: now }).where(eq(hvSubagents.id, id)).returning().all())[0]!;
+      const row = await this.updateDefinition(agentId, id, { ...changes, triggers: workerTriggers("triggers" in changes ? changes.triggers : current.triggers), ...(current.kind === "orchestrator" ? { tools: input.tools } : {}), updatedAt: now });
       if (current.kind === "orchestrator") {
         // Durable's public configure() changes AgentDoc only. GenerationTask
         // fixes each request in prepare; during this tool round it is waiting.
@@ -673,8 +618,8 @@ export class SubagentService {
       const row = await this.definition(agentId, id);
       this.checkUpdatedAt(row, expectedUpdatedAt);
       if (row.kind === "orchestrator") throw new AgentError("The main orchestrator cannot be archived or deleted.", 409);
-      if (await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.subagentId, id), inArray(hvSubagentRuns.status, active))).get()) throw new AgentError("Stop or finish the active assignment before archiving.", 409);
-      await this.db.update(hvSubagents).set({ archived: true, enabled: false, nextRunAt: null, updatedAt: Math.max(Date.now(), row.updatedAt + 1) }).where(eq(hvSubagents.id, id)).run();
+      if ((await this.readRuns(agentId)).some((run) => run.subagentId === id && active.includes(run.status as typeof active[number]))) throw new AgentError("Stop or finish the active assignment before archiving.", 409);
+      await this.updateDefinition(agentId, id, { archived: true, enabled: false, nextRunAt: null, updatedAt: Math.max(Date.now(), row.updatedAt + 1) });
       this.dashboardChanged(agentId);
     });
   }
@@ -685,7 +630,7 @@ export class SubagentService {
       if (current.kind === "orchestrator") throw new AgentError("The main orchestrator cannot be unarchived.", 409);
       if (!current.archived) return current;
       await this.validateTriggers(agentId, id, current.triggers, current, false, current.triggers);
-      const row = (await this.db.update(hvSubagents).set({ archived: false, enabled: false, nextRunAt: null, updatedAt: Date.now() }).where(eq(hvSubagents.id, id)).returning().all())[0]!;
+      const row = await this.updateDefinition(agentId, id, { archived: false, enabled: false, nextRunAt: null, updatedAt: Date.now() });
       this.host.changed(agentId); this.dashboardChanged(agentId);
       return row;
     });
@@ -693,14 +638,14 @@ export class SubagentService {
   async listWorkers(agentId: string, actor?: MemoryActor): Promise<(Pick<SubagentRow, "id" | "name" | "description" | "tools" | "enabled" | "delegatable"> & { inboxEnabled?: boolean })[]> {
     if (actor) {
       if (actor.agentId !== agentId) throw new AgentError("Invalid delegation caller", 403);
-      await this.database.appTransaction((_db, tx) => assertActiveActor(tx, actor));
+      await this.database.documents((tx) => assertActiveActor(tx, actor));
     }
-    return (await this.db.select().from(hvSubagents).where(and(eq(hvSubagents.agentId, agentId), eq(hvSubagents.kind, "worker"), eq(hvSubagents.archived, false))).orderBy(asc(hvSubagents.createdAt), asc(hvSubagents.id)).all())
+    return (await this.readDefinitions(agentId)).filter((row) => row.kind === "worker" && !row.archived).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
       .filter((target) => !actor?.runId || (target.triggers.inboxEnabled && target.enabled && target.delegatable && target.triggers.workerDelegates.includes(actor.subagentId!)))
       .map(({ id, name, description, tools, enabled, delegatable, triggers }) => ({ id, name, description, tools, enabled, delegatable, ...(triggers.inboxEnabled ? { inboxEnabled: true } : {}) }));
   }
   async childRuns(agentId: string, id: string): Promise<SubagentRun[]> {
-    return this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.parentRunId, id))).orderBy(asc(hvSubagentRuns.createdAt), asc(hvSubagentRuns.id)).all();
+    return this.database.documents(async (tx) => (await readSubagentChildRuns(tx, id)).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)));
   }
   /** Persist the slot lease separately from assignment status. Waiting parents
    * and queued children remain active without occupying the execution pool. */
@@ -718,18 +663,18 @@ export class SubagentService {
         signal.throwIfAborted();
         dirty = false;
         await assertAgentExecutable(this.database, agentId);
-        const admitted = await this.database.appTransaction(async (db) => {
-          const run = (await db.select().from(hvSubagentRuns).where(eq(hvSubagentRuns.id, id)).get())!;
+        const admitted = await this.database.documents(async (tx) => {
+          const runs = await readActiveSubagentRuns(tx, agentId);
+          const run = (await tx.doc(SubagentRunDoc, id, null)).value!;
           if (!active.includes(run.status as typeof active[number]) || run.phase === "settled" || Date.now() >= deadline) return "expired";
           if (run.parentRunId) {
-            const parent = await db.select().from(hvSubagentRuns).where(eq(hvSubagentRuns.id, run.parentRunId)).get();
+            const parent = runs.find((row) => row.id === run.parentRunId);
             if (!parent || !active.includes(parent.status as typeof active[number]) || parent.phase === "settled") return "expired";
           }
           if (run.phase === "executing") return "admitted";
           // A stopping execution retains its lease until cancellation joins it.
-          const occupied = await db.select({ total: count() }).from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), inArray(hvSubagentRuns.status, active), inArray(hvSubagentRuns.phase, ["executing", "settled"]))).get();
-          if (occupied!.total >= 4) return "wait";
-          await db.update(hvSubagentRuns).set({ phase: "executing" }).where(eq(hvSubagentRuns.id, id)).run();
+          if (runs.filter(occupiesSlot).length >= 4) return "wait";
+          await putSubagentRun(tx, { ...run, phase: "executing" });
           return "admitted";
         });
         if (admitted === "expired") return false;
@@ -748,7 +693,10 @@ export class SubagentService {
     const pending = (await this.childRuns(run.agentId, run.id)).filter((child) => child.deliveredAt === null || active.includes(child.status as typeof active[number]));
     if (!pending.length) return [];
     for (const child of pending) if (child.taskId === null) await this.dispatch(this.binding(run.agentId), child);
-    await this.db.update(hvSubagentRuns).set({ phase: "waiting", result }).where(and(eq(hvSubagentRuns.id, run.id), inArray(hvSubagentRuns.status, active), eq(hvSubagentRuns.phase, "executing"))).run();
+    await this.database.documents(async (tx) => {
+      const doc = await tx.doc(SubagentRunDoc, run.id, null);
+      if (doc.value && isActive(doc.value) && doc.value.phase === "executing") { doc.value.phase = "waiting"; doc.value.result = result; await putSubagentRun(tx, doc.value); }
+    });
     this.historyChanged(run.agentId, run.subagentId); this.slotsChanged(run.agentId);
     const refreshed = await this.childRuns(run.agentId, run.id);
     return refreshed.filter((child) => pending.some((item) => item.id === child.id));
@@ -767,15 +715,24 @@ export class SubagentService {
   }
   async delivered(agentId: string, parentId: string, ids: string[]) {
     if (!ids.length) return;
-    await this.db.update(hvSubagentRuns).set({ deliveredAt: Date.now() }).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.parentRunId, parentId), inArray(hvSubagentRuns.id, ids), isNull(hvSubagentRuns.deliveredAt))).run();
+    await this.database.documents(async (tx) => {
+      for (const id of ids) {
+        const doc = await tx.doc(SubagentRunDoc, id, null);
+        if (doc.value?.agentId === agentId && doc.value.parentRunId === parentId && doc.value.deliveredAt === null) { doc.value.deliveredAt = Date.now(); await putSubagentRun(tx, doc.value); }
+      }
+    });
   }
   /** Close admissions before joining child work. This never cancels orders. */
   async stopGroup(agentId: string, id: string) {
-    await this.db.update(hvSubagentRuns).set({ phase: "settled" }).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.id, id), inArray(hvSubagentRuns.status, active))).run();
+    await this.database.documents(async (tx) => {
+      const doc = await tx.doc(SubagentRunDoc, id, null);
+      if (doc.value?.agentId === agentId && isActive(doc.value)) { doc.value.phase = "settled"; await putSubagentRun(tx, doc.value); }
+    });
     for (const child of await this.childRuns(agentId, id)) if (active.includes(child.status as typeof active[number])) await this.stopRun(agentId, child.id);
   }
   async internalRun(agentId: string, id: string): Promise<SubagentRun> {
-    const run = await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.id, id))).get();
+    const run = await this.database.documents(async (tx) => copyDocumentValue((await tx.doc(SubagentRunDoc, id, null)).value));
+    if (run?.agentId !== agentId) throw new AgentError("Assignment not found", 404);
     if (!run) throw new AgentError("Assignment not found", 404); return run;
   }
   private async canWake(agentId: string) {
@@ -803,12 +760,12 @@ export class SubagentService {
     if (actor && (actor.agentId !== agentId || (actor.runId ? !actor.subagentId : actor.subagentId !== `main:${agentId}`))) throw new AgentError("Invalid delegation caller", 403);
     if (actor?.runId && intent !== "evaluation") throw new AgentError("Only the orchestrator can delegate operator intent", 403);
     if (actor?.runId) {
-      const source = await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.id, actor.runId))).get();
+      const source = await this.database.documents(async (tx) => copyDocumentValue((await tx.doc(SubagentRunDoc, actor.runId!, null)).value));
       if (source?.parentRunId) throw new AgentError("Background tasks cannot delegate onward", 403);
     }
     if (refs.length > 20 || refs.some((ref) => !/^m[1-9][0-9]*$/.test(ref))) throw new AgentError("Supply up to 20 exact published research references");
     const payload: WorkerRequestPayload = { intent, reason: "delegation", task: assignment(task), callerSubagentId: actor?.subagentId ?? `main:${agentId}`, callerRunId: actor?.runId ?? null, researchRefs: [...new Set(refs)] };
-    const prior = await this.db.select().from(hvWorkerRequests).where(and(eq(hvWorkerRequests.agentId, agentId), eq(hvWorkerRequests.subagentId, id), eq(hvWorkerRequests.eventKey, submissionId))).get();
+    const prior = await this.database.documents(async (tx) => await getWorkerRequestByEvent(tx, agentId, id, submissionId));
     if (prior) {
       if (canonical(prior.payload) !== canonical(payload)) throw new AgentError("Worker request ID was already used", 409);
       return this.requestReceipt(prior);
@@ -827,31 +784,34 @@ export class SubagentService {
       if (!this.ready) throw new AgentError("Agent execution is not ready", 503);
       const target = await this.definition(agentId, id);
       if (payload.task.length > 12000) throw new AgentError("Worker requests must contain at most 12,000 characters");
-      const row = await this.database.appTransaction(async (db, tx) => {
+      const row = await this.database.documents(async (tx) => {
         signal?.throwIfAborted();
-        const prior = await db.select().from(hvWorkerRequests).where(and(eq(hvWorkerRequests.agentId, agentId), eq(hvWorkerRequests.subagentId, id), eq(hvWorkerRequests.eventKey, key))).get();
+        const prior = await getWorkerRequestByEvent(tx, agentId, id, key);
         if (prior) { if (canonical(prior.payload) !== canonical(payload)) throw new AgentError("Worker request ID was already used", 409); return prior; }
         if (actor) await assertActiveActor(tx, actor);
         if (target.kind !== "worker" || !target.enabled || target.archived || !target.delegatable || !target.triggers.inboxEnabled) throw new AgentError("The worker is unavailable for delegation", 409);
         for (const ref of payload.researchRefs) {
-          if (!await tx.get("SELECT number FROM hv_memories WHERE agent_id=? AND number=? AND kind='research'", agentId, Number(ref.slice(1)))) throw new AgentError("Research reference not found in this Agent", 404);
+          if (!(await tx.doc(memoryDocuments, agentId, null)).publications.some((row) => row.number === Number(ref.slice(1)) && row.kind === "research")) throw new AgentError("Research reference not found in this Agent", 404);
         }
         if (actor?.runId) {
-          const sourceRun = await db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.id, actor.runId), eq(hvSubagentRuns.subagentId, actor.subagentId!), inArray(hvSubagentRuns.status, active))).get();
+          const candidate = (await tx.doc(SubagentRunDoc, actor.runId, null)).value;
+          const sourceRun = candidate?.agentId === agentId && candidate.subagentId === actor.subagentId && isActive(candidate) ? candidate : null;
           if (!sourceRun || sourceRun.parentRunId !== null || sourceRun.conversationId !== actor.conversationId) throw new AgentError("Delegation caller does not match an active assignment", 403);
           // Source permissions belong to this admitted assignment, not a later
           // definition edit. The recipient's current approval still applies.
           const source = sourceRun.config;
-          if (source.agentId !== agentId || source.id !== actor.subagentId || !source.enabled || source.archived || source.triggers.inboxEnabled || !normalizeDelegationTools(source.tools).includes("delegate_subagent") || !target.triggers.workerDelegates.includes(source.id)) throw new AgentError("Worker delegation permission is unavailable", 403);
+          if (source.agentId !== agentId || source.id !== actor.subagentId || !source.enabled || source.archived || source.triggers.inboxEnabled || !source.tools.includes("delegate_subagent") || !target.triggers.workerDelegates.includes(source.id)) throw new AgentError("Worker delegation permission is unavailable", 403);
           // Empty references must never vacuously deduplicate a self-contained task.
           if (payload.researchRefs.length) {
-            const publications = await db.select().from(hvWorkerRequests).where(and(eq(hvWorkerRequests.agentId, agentId), eq(hvWorkerRequests.subagentId, id), inArray(hvWorkerRequests.eventKey, payload.researchRefs.map((ref) => `research:${ref.slice(1)}`)))).all();
+            const publications = (await Promise.all(payload.researchRefs.map((ref) => getWorkerRequestByEvent(tx, agentId, id, `research:${ref.slice(1)}`)))).filter((row): row is WorkerRequest => row !== null);
             if (publications.length === payload.researchRefs.length) return publications[0]!;
           }
         }
-        const pending = await db.select({ total: count() }).from(hvWorkerRequests).where(and(eq(hvWorkerRequests.subagentId, id), isNull(hvWorkerRequests.runId), isNull(hvWorkerRequests.discardedReason))).get();
-        if (pending!.total >= 500) throw new AgentError("Worker inbox is full", 429);
-        return (await db.insert(hvWorkerRequests).values({ id: randomUUID(), agentId, subagentId: id, eventKey: key, payload, createdAt: Date.now() }).returning().get())!;
+        const pending = (await readWorkerPendingRequests(tx, id)).length;
+        if (pending >= 500) throw new AgentError("Worker inbox is full", 429);
+        const row: WorkerRequest = { id: randomUUID(), agentId, subagentId: id, eventKey: key, payload, createdAt: Date.now(), runId: null, discardedReason: null };
+        await putWorkerRequest(tx, row);
+        return row;
       });
       this.historyChanged(agentId, id);
       return this.requestReceipt(row);
@@ -860,19 +820,19 @@ export class SubagentService {
   private requestReceipt(row: WorkerRequest) { return { id: row.id, status: row.runId ? "dispatched" : row.discardedReason ? "discarded" : "pending", runId: row.runId }; }
   listRunEvidence(agentId: string, input: unknown) { return listRuns(this.database, agentId, input); }
   async readRunEvidence(agentId: string, id: string, input: unknown) {
-    const request = await this.db.select().from(hvWorkerRequests).where(and(eq(hvWorkerRequests.agentId, agentId), eq(hvWorkerRequests.id, id))).get();
+    const request = await this.database.documents(async (tx) => (await readWorkerRequests(tx, agentId)).find((row) => row.id === id));
     if (request && !request.runId) return { request: { id: request.id, subagentId: request.subagentId, createdAt: request.createdAt, discardedReason: request.discardedReason }, run: null };
     const run = await this.internalRun(agentId, request?.runId ?? id);
     return { ...(request ? { requestId: request.id } : {}), ...await inspectRun(this.database, this.execution, this.binding(agentId).harness, agentId, run, input) };
   }
   async assignmentStatus(agentId: string, id: string) {
-    const request = await this.db.select().from(hvWorkerRequests).where(and(eq(hvWorkerRequests.agentId, agentId), eq(hvWorkerRequests.id, id))).get();
+    const request = await this.database.documents(async (tx) => (await readWorkerRequests(tx, agentId)).find((row) => row.id === id));
     const view = (run: SubagentRun) => ({ id: run.id, subagentId: run.subagentId, status: run.status, task: run.task, result: run.result, createdAt: run.createdAt, finishedAt: run.finishedAt });
     if (!request) return view(await this.internalRun(agentId, id));
     return { request, run: request.runId ? view(await this.internalRun(agentId, request.runId)) : null };
   }
-  private async requestWarningTx(tx: SqliteExecutor, request: WorkerRequest, reason: string, paused = false) {
-    const worker = await tx.get<{ name: string }>("SELECT name FROM hv_subagents WHERE agent_id=? AND id=?", request.agentId, request.subagentId);
+  private async requestWarningTx(tx: Tx, request: WorkerRequest, reason: string, paused = false) {
+    const worker = (await readSubagentDefinitions(tx, request.agentId)).find((row) => row.id === request.subagentId);
     const name = worker?.name ?? "Worker";
     return this.notifications.systemWarningTx(tx, request.agentId, `worker-request:${request.id}:${paused ? "paused" : "discarded"}`, {
       title: `${name} assignment ${paused ? "waiting while paused" : reason.startsWith("Request expired") ? "expired before starting" : "discarded before starting"}`,
@@ -881,9 +841,12 @@ export class SubagentService {
     }, { source: name, subagentId: request.subagentId });
   }
   private async discardRequest(request: WorkerRequest, reason: string) {
-    const discarded = await this.database.appTransaction(async (db, tx) => {
-      const row = await db.update(hvWorkerRequests).set({ discardedReason: reason }).where(and(eq(hvWorkerRequests.id, request.id), isNull(hvWorkerRequests.runId), isNull(hvWorkerRequests.discardedReason))).returning().get();
-      if (!row) return false;
+    const discarded = await this.database.documents(async (tx) => {
+      const doc = await tx.doc(WorkerRequestDoc, request.id, null);
+      const row = doc.value;
+      if (!row || row.runId !== null || row.discardedReason !== null) return false;
+      row.discardedReason = reason;
+      await putWorkerRequest(tx, row);
       await this.requestWarningTx(tx, row, reason);
       return true;
     });
@@ -898,14 +861,14 @@ export class SubagentService {
     const binding = this.bindings.get(agentId); if (!binding) return;
     const target = await this.definition(agentId, id);
     if (target.archived || !target.triggers.inboxEnabled) {
-      const requests = await this.db.select().from(hvWorkerRequests).where(and(eq(hvWorkerRequests.subagentId, id), isNull(hvWorkerRequests.runId), isNull(hvWorkerRequests.discardedReason))).all();
+      const requests = await this.database.documents(async (tx) => (await readWorkerPendingRequests(tx, id)));
       for (const request of requests) await this.discardRequest(request, "Worker inbox disabled or archived");
       return;
     }
     if (!target.enabled) {
-      const stalled = await this.db.select().from(hvWorkerRequests).where(and(eq(hvWorkerRequests.subagentId, id), isNull(hvWorkerRequests.runId), isNull(hvWorkerRequests.discardedReason), lte(hvWorkerRequests.createdAt, now - target.timeoutSeconds * 1000))).all();
+      const stalled = await this.database.documents(async (tx) => (await readWorkerPendingRequests(tx, id)).filter((row) => row.createdAt <= now - target.timeoutSeconds * 1000));
       for (const request of stalled) {
-        const warning = await this.database.transaction((tx) => this.requestWarningTx(tx, request, "The worker is paused. This request remains queued, but it will expire before dispatch when the worker resumes.", true));
+        const warning = await this.database.documents((tx) => this.requestWarningTx(tx, request, "The worker is paused. This request remains queued, but it will expire before dispatch when the worker resumes.", true));
         if (warning.created) {
           this.notifications.changed(agentId);
           this.log?.warn({ agentId, subagentId: id, requestId: request.id }, "Worker request waiting while paused");
@@ -913,7 +876,7 @@ export class SubagentService {
       }
       return;
     }
-    const requests = await this.db.select().from(hvWorkerRequests).where(and(eq(hvWorkerRequests.subagentId, id), isNull(hvWorkerRequests.runId), isNull(hvWorkerRequests.discardedReason))).orderBy(sql`CASE json_extract(${hvWorkerRequests.payload}, '$.intent') WHEN 'account_event' THEN 0 WHEN 'operator_trade' THEN 1 ELSE 2 END`, asc(hvWorkerRequests.createdAt), asc(hvWorkerRequests.id)).limit(256).all();
+    const requests = await this.database.documents(async (tx) => (await readWorkerPendingRequests(tx, id)).sort((a,b) => requestPriority(a) - requestPriority(b) || a.createdAt - b.createdAt || a.id.localeCompare(b.id)).slice(0, 256));
     const pending = [];
     for (const request of requests) {
       const payload = request.payload;
@@ -925,16 +888,17 @@ export class SubagentService {
       } else pending.push(request);
     }
     if (!pending.length) return;
-    const running = await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), inArray(hvSubagentRuns.status, active))).all();
-    if (running.filter((run) => run.phase === "executing" || run.phase === "settled").length >= 4 || running.some((run) => run.subagentId === id && run.parentRunId === null) || await this.recoveryPending(agentId, id, binding)) return;
+    const running = await this.database.documents(async (tx) => (await readActiveSubagentRuns(tx, agentId)));
+    if (running.filter((run) => run.phase === "executing" || run.phase === "settled").length >= 4 || running.some((run) => run.subagentId === id && run.parentRunId === null)) return;
     await this.validateModel(binding.userId, target, target.thinkingLevel);
     const batch = requestBatch(pending);
-    const run = await this.database.appTransaction(async (db, tx) => {
-      const occupied = await db.select({ total: count() }).from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), inArray(hvSubagentRuns.status, active), inArray(hvSubagentRuns.phase, ["executing", "settled"]))).get();
-      if (occupied!.total >= 4) return null;
-      const admitted = (await db.insert(hvSubagentRuns).values({ id: randomUUID(), agentId, subagentId: id, requestId: `inbox:${batch[0]!.id}`, source: batch[0]!.payload.reason === "delegation" ? "delegation" : "event", task: assignment(inboxAssignment(batch)), config: target, phase: "executing", createdAt: Date.now(), deadlineAt: Date.now() + target.timeoutSeconds * 1000 }).returning().get())!;
+    const run = await this.database.documents(async (tx) => {
+      const occupied = (await readActiveSubagentRuns(tx, agentId)).filter(occupiesSlot).length;
+      if (occupied >= 4) return null;
+      const admitted = newRun({ id: randomUUID(), agentId, subagentId: id, requestId: `inbox:${batch[0]!.id}`, source: batch[0]!.payload.reason === "delegation" ? "delegation" : "event", task: assignment(inboxAssignment(batch)), config: target, phase: "executing", createdAt: Date.now(), deadlineAt: Date.now() + target.timeoutSeconds * 1000 });
+      await putSubagentRun(tx, admitted);
       await this.execution.snapshotRunTx(tx, admitted);
-      await db.update(hvWorkerRequests).set({ runId: admitted.id }).where(inArray(hvWorkerRequests.id, batch.map((request) => request.id))).run();
+      for (const request of batch) await putWorkerRequest(tx, { ...request, runId: admitted.id });
       return admitted;
     });
     if (!run) return;
@@ -945,23 +909,24 @@ export class SubagentService {
     return this.execute(agentId, async () => {
       if (!this.ready) throw new AgentError("Agent execution is not ready", 503);
       task = assignment(task); const binding = this.binding(agentId);
-      const previous = await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.requestId, submissionId))).get();
+      const previous = await this.database.documents(async (tx) => await getSubagentRunByRequest(tx, agentId, submissionId));
       if (previous) { if (previous.subagentId !== id || previous.task !== task) throw new AgentError("Assignment request was already used.", 409); return previous; }
       const definition = await this.definition(agentId, id);
       subagentInput(definition);
       if (definition.kind !== "worker" || (source !== "manual" && !definition.enabled) || definition.archived || (source === "delegation" && !definition.delegatable)) throw new AgentError("This worker is not available for this assignment.", 409);
       await this.validateModel(binding.userId, definition, definition.thinkingLevel);
-      const runs = await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), inArray(hvSubagentRuns.status, active))).all();
-      if (runs.some((run) => run.subagentId === id && run.parentRunId === null) || await this.recoveryPending(agentId, id, binding)) throw new AgentError("This worker already has an active assignment.", 409);
+      const runs = await this.database.documents(async (tx) => (await readActiveSubagentRuns(tx, agentId)));
+      if (runs.some((run) => run.subagentId === id && run.parentRunId === null)) throw new AgentError("This worker already has an active assignment.", 409);
       if (runs.filter((run) => run.phase === "executing" || run.phase === "settled").length >= 4) throw new AgentError("This Agent already has four active workers.", 429);
-      const run = await this.database.appTransaction(async (db, tx) => {
+      const run = await this.database.documents(async (tx) => {
         signal?.throwIfAborted();
-        const occupied = await db.select({ total: count() }).from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), inArray(hvSubagentRuns.status, active), inArray(hvSubagentRuns.phase, ["executing", "settled"]))).get();
-        if (occupied!.total >= 4) throw new AgentError("This Agent already has four active workers.", 429);
+        const occupied = (await readActiveSubagentRuns(tx, agentId)).filter(occupiesSlot).length;
+        if (occupied >= 4) throw new AgentError("This Agent already has four active workers.", 429);
         for (const ref of refs) {
-          if (!await tx.get("SELECT number FROM hv_memories WHERE agent_id=? AND number=? AND kind='research'", agentId, Number(ref.slice(1)))) throw new AgentError("Research reference not found in this Agent", 404);
+          if (!(await tx.doc(memoryDocuments, agentId, null)).publications.some((row) => row.number === Number(ref.slice(1)) && row.kind === "research")) throw new AgentError("Research reference not found in this Agent", 404);
         }
-        const admitted = (await db.insert(hvSubagentRuns).values({ id: randomUUID(), agentId, subagentId: id, requestId: submissionId, source, task, config: definition, phase: "executing", createdAt: Date.now(), deadlineAt: Date.now() + definition.timeoutSeconds * 1000 }).returning().all())[0]!;
+        const admitted = newRun({ id: randomUUID(), agentId, subagentId: id, requestId: submissionId, source, task, config: definition, phase: "executing", createdAt: Date.now(), deadlineAt: Date.now() + definition.timeoutSeconds * 1000 });
+      await putSubagentRun(tx, admitted);
         await this.execution.snapshotRunTx(tx, admitted);
         signal?.throwIfAborted();
         return admitted;
@@ -980,15 +945,11 @@ export class SubagentService {
         return;
       }
       const taskId = await binding.main.commit(async (tx) => {
-        const receipt = await tx.doc(RunReceipt, binding.main.id, reportOnly ? `${run.id}:report` : run.id, null);
-        if (receipt.taskId === null) {
-          const owner = parent ? (await tx.doc(RunReceipt, binding.main.id, parent.id, null)).taskId : null;
-          if (parent && owner === null) throw new AgentError("Parent task ownership is unavailable", 503);
-          receipt.taskId = await tx.createTask(binding.runner, { runId: run.id, reportOnly }, parent ? { ownership: { kind: "task", taskId: owner as TaskId }, background: false } : { ownership: { kind: "conversation" }, background: true });
-        }
-        return receipt.taskId;
+        const owner = parent ? (await tx.doc(RunReceipt, binding.main.id, parent.id, null)).taskId : null;
+        if (parent && owner === null) throw new AgentError("Parent task ownership is unavailable", 503);
+        return admitWorkerTask(tx, binding.main.id, binding.runner, run, reportOnly, owner as TaskId | null);
       }, context);
-      await this.db.update(hvSubagentRuns).set({ taskId }).where(eq(hvSubagentRuns.id, run.id)).run();
+      await this.database.documents(async (tx) => { const doc = await tx.doc(SubagentRunDoc, run.id, null); if (doc.value) { doc.value.taskId = taskId; await putSubagentRun(tx, doc.value); } });
       binding.harness.resume();
     } catch (error) {
       // Inbox/schedule admission creates the run inside the item action.
@@ -997,23 +958,37 @@ export class SubagentService {
     }
   }
   async started(run: SubagentRun, conversationId: number) {
-    await this.database.appTransaction(async (db) => {
-      await db.update(hvSubagentRuns).set({ conversationId, status: "running" }).where(and(eq(hvSubagentRuns.id, run.id), inArray(hvSubagentRuns.status, active))).run();
-      if (run.config.persistent) await db.update(hvSubagents).set({ conversationId }).where(eq(hvSubagents.id, run.subagentId)).run();
+    await this.database.documents(async (tx) => {
+      const doc = await tx.doc(SubagentRunDoc, run.id, null);
+      if (doc.value && isActive(doc.value)) { doc.value.conversationId = conversationId; doc.value.status = "running"; await putSubagentRun(tx, doc.value); }
+      if (run.config.persistent) {
+        const definition = (await readSubagentDefinitions(tx, run.agentId)).find((row) => row.id === run.subagentId);
+        if (definition) await putSubagentDefinition(tx, { ...definition, conversationId });
+      }
     });
     this.historyChanged(run.agentId, run.subagentId);
   }
   async finish(id: string, status: "completed" | "failed" | "cancelled" | "skipped", result: string) {
-    const run = await this.db.update(hvSubagentRuns).set({ status: status === "completed" ? sql`CASE WHEN ${hvSubagentRuns.phase} = 'settled' THEN 'cancelled' ELSE ${status} END` : status, phase: "settled", result, finishedAt: Date.now() }).where(and(eq(hvSubagentRuns.id, id), inArray(hvSubagentRuns.status, active))).returning({ agentId: hvSubagentRuns.agentId, subagentId: hvSubagentRuns.subagentId }).get();
+    const run = await this.database.documents(async (tx) => {
+      const doc = await tx.doc(SubagentRunDoc, id, null);
+      if (!doc.value || !isActive(doc.value)) return null;
+      const row = doc.value;
+      row.status = status === "completed" && row.phase === "settled" ? "cancelled" : status;
+      row.phase = "settled"; row.result = result; row.finishedAt = Date.now();
+      await putSubagentRun(tx, row);
+      return { agentId: row.agentId, subagentId: row.subagentId };
+    });
     if (run) { this.historyChanged(run.agentId, run.subagentId); this.slotsChanged(run.agentId); }
   }
-  async reported(id: string) { await this.db.update(hvSubagentRuns).set({ reportedAt: Date.now() }).where(eq(hvSubagentRuns.id, id)).run(); }
+  async reported(id: string) {
+    await this.database.documents(async (tx) => { const doc = await tx.doc(SubagentRunDoc, id, null); if (doc.value) { doc.value.reportedAt = Date.now(); await putSubagentRun(tx, doc.value); } });
+  }
   async stop(userId: string, agentId: string, runId: string) {
     await this.host.owned(userId, agentId);
     return this.serial(agentId, async () => {
-      const request = await this.db.select().from(hvWorkerRequests).where(and(eq(hvWorkerRequests.agentId, agentId), eq(hvWorkerRequests.id, runId))).get();
+      const request = await this.database.documents(async (tx) => (await readWorkerRequests(tx, agentId)).find((row) => row.id === runId));
       if (request && !request.runId) {
-        await this.db.update(hvWorkerRequests).set({ discardedReason: "Discarded by operator. Existing orders were not canceled." }).where(eq(hvWorkerRequests.id, request.id)).run();
+        await this.database.documents(async (tx) => { const doc = await tx.doc(WorkerRequestDoc, request.id, null); if (doc.value) { doc.value.discardedReason = "Discarded by operator. Existing orders were not canceled."; await putWorkerRequest(tx, doc.value); } });
         this.historyChanged(agentId, request.subagentId); return;
       }
       if (request?.runId) throw new AgentError("This request has already dispatched; stop its run explicitly", 409);
@@ -1048,73 +1023,13 @@ export class SubagentService {
   private async startScheduler() {
     if (this.ready) return;
     // No catch-up burst after downtime; pending admitted assignments are recovered separately.
-    const definitions = await this.db.select().from(hvSubagents).where(eq(hvSubagents.kind, "worker")).all();
-    for (const row of definitions) await this.db.update(hvSubagents).set({ nextRunAt: row.enabled && !row.archived ? nextCandleRun(Date.now(), row.schedule, row.delaySeconds) : null }).where(eq(hvSubagents.id, row.id)).run();
+    const definitions = (await this.allDefinitions()).filter((row) => row.kind === "worker");
+    for (const row of definitions) await this.database.documents((tx) => putSubagentDefinition(tx, { ...row, nextRunAt: row.enabled && !row.archived ? nextCandleRun(Date.now(), row.schedule, row.delaySeconds) : null }));
     if (this.stopping || this.draining) return;
     this.ready = true;
     this.log?.info("Starting sub-agent scheduler");
     this.timer = setInterval(() => { void this.tick(); }, 1000); this.timer.unref();
     await this.tick();
-  }
-  private async recoveryPending(agentId: string, subagentId: string, binding: Binding) {
-    const runs = await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.subagentId, subagentId), or(inArray(hvSubagentRuns.status, active), isNull(hvSubagentRuns.reportedAt)))).all();
-    for (const run of runs) if (await binding.main.commit(async (tx) => (await tx.doc(ParkedRunRecovery, binding.main.id, run.id, null)).pending, context)) return true;
-    return false;
-  }
-  /** Outside the admission lock: abort APIs can join invocations waiting for that lock. */
-  private async recoverParkedRuns(agentId: string, binding: Binding, markOnly = false) {
-    const attached = await binding.harness.watchTaskGraph(context);
-    const graph = attached.value;
-    await attached.stop();
-    const liveRunners = new Map<string, number>();
-    for (const node of Object.values(graph.tasks)) {
-      if (node.kind !== "hv.subagent-runner") continue;
-      const task = await binding.harness.getTask(node.id as RunnerId, context);
-      const input = task?.input;
-      if (input && typeof input === "object" && "runId" in input && typeof input.runId === "string") liveRunners.set(input.runId, node.id);
-    }
-    // Live runner IDs cover a report parked after reportedAt but before its
-    // terminal commit. Pending cleanup otherwise keeps reportedAt null.
-    const runs = await this.db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), or(inArray(hvSubagentRuns.status, active), isNull(hvSubagentRuns.reportedAt), inArray(hvSubagentRuns.id, [...liveRunners.keys()])))).all();
-    for (const run of runs) {
-      // Dispatch may have committed its receipt before the application task ID.
-      const taskId = liveRunners.get(run.id) ?? run.taskId ?? await binding.main.commit(async (tx) => (await tx.doc(RunReceipt, binding.main.id, run.id, null)).taskId, context);
-      if (taskId === null) continue;
-      const recovery = await binding.main.commit(async (tx) => { const doc = await tx.doc(ParkedRunRecovery, binding.main.id, run.id, null); return { ...doc }; }, context);
-      if (recovery.done) { await this.reported(run.id); continue; }
-      const workerConversation = recovery.pending ? recovery.conversationId : active.includes(run.status as typeof active[number]) ? run.conversationId : null;
-      const ids = new Set<number>([taskId]);
-      const conversations = new Set<number>();
-      if (workerConversation !== null) conversations.add(workerConversation);
-      let changed = true;
-      while (changed) {
-        changed = false;
-        for (const node of Object.values(graph.tasks)) {
-          if (!ids.has(node.id) && !conversations.has(node.conversationId) && (node.owner === undefined || !ids.has(node.owner))) continue;
-          if (!ids.has(node.id)) { ids.add(node.id); changed = true; }
-          for (const id of node.conversations) if (!conversations.has(id)) { conversations.add(id); changed = true; }
-        }
-      }
-      // Pi Durable 1.5 settles restart-limited tasks. Only finish legacy cleanup.
-      if (!recovery.pending) continue;
-      await binding.main.commit(async (tx) => { const doc = await tx.doc(ParkedRunRecovery, binding.main.id, run.id, null); doc.pending = true; doc.conversationId = workerConversation; }, context);
-      // Preserve the ID and completed results. Finish first so the runner's abort
-      // handler cannot replace the failure with a generic cancellation result.
-      await this.db.update(hvSubagentRuns).set({ taskId, reportedAt: null }).where(eq(hvSubagentRuns.id, run.id)).run();
-      await this.finish(run.id, "failed", parkedRunReason);
-      // abortTask marks while paused and bypasses restart parking for cancellation.
-      // Mark the whole scope before resume; never retryTask or replay an input.
-      const cancellation = withAbortSignal(AbortSignal.any([this.host.signal(agentId), this.historyShutdown.signal, AbortSignal.timeout(10_000)]), context);
-      for (const id of ids) if (graph.tasks[String(id)]) await binding.harness.abortTask(id as RunnerId, cancellation);
-      if (markOnly) continue;
-      for (const id of conversations) await (await binding.harness.conversation(id as ConversationId, cancellation))?.abort(cancellation, { background: true });
-      await cancelTaskScope(binding.harness, [taskId], workerConversation === null ? [] : [workerConversation], cancellation);
-      // Suppress automatic reporting, including report-only tasks. The existing
-      // result and any already delivered report remain unchanged.
-      await binding.main.commit(async (tx) => { const doc = await tx.doc(ParkedRunRecovery, binding.main.id, run.id, null); doc.pending = false; doc.done = true; }, context);
-      await this.reported(run.id);
-      this.historyChanged(agentId, run.subagentId);
-    }
   }
   /** Public clock seam for deterministic scheduling tests; never overlaps ticks. */
   tick(now = Date.now()): Promise<void> {
@@ -1126,23 +1041,11 @@ export class SubagentService {
     this.tickActive = true;
     this.ticking = this.ticking.then(async () => {
       if (this.stopping || this.draining) return;
-      const recoveryFailed = new Set<string>();
-      for (const [agentId, binding] of this.bindings) {
-        if (this.host.signal(agentId).aborted || !await agentExecutable(this.database, agentId)) continue;
-        try {
-          await this.host.recoverParkedMain?.(agentId);
-          await this.recoverParkedRuns(agentId, binding);
-        } catch (error) {
-          recoveryFailed.add(agentId);
-          this.log?.warn({ err: error, agentId }, "Parked-task cleanup deferred; new work remains blocked for this Agent");
-          if (!this.database.available || sqliteFailure(error)) throw error;
-        }
-      }
       // Dispatch intents persisted before a crash; detect terminal task failures too.
-      const pending = await this.db.select().from(hvSubagentRuns).where(or(inArray(hvSubagentRuns.status, active), isNull(hvSubagentRuns.reportedAt))).all();
+      const pending = (await this.allRuns()).filter((row) => isActive(row) || row.reportedAt === null);
       for (const run of pending) {
         if (this.stopping || this.draining) return;
-        const binding = this.bindings.get(run.agentId); if (recoveryFailed.has(run.agentId) || !binding || this.host.signal(run.agentId).aborted || !await agentExecutable(this.database, run.agentId)) continue;
+        const binding = this.bindings.get(run.agentId); if (!binding || this.host.signal(run.agentId).aborted || !await agentExecutable(this.database, run.agentId)) continue;
         await this.schedulerItem(run.agentId, run.subagentId, run.id, () => this.serial(run.agentId, async () => {
           const current = await this.internalRun(run.agentId, run.id);
           if (current.phase === "settled" && active.includes(current.status as typeof active[number])) await this.stopRun(current.agentId, current.id);
@@ -1157,26 +1060,26 @@ export class SubagentService {
               else await this.reported(current.id);
             } else if (task?.state.status === "terminal" && current.reportedAt === null) {
               if (task.state.outcome.status !== "completed" && task.state.outcome.status !== "aborted") {
-                await this.db.update(hvSubagentRuns).set({ result: `${current.result}\nCompletion reporting failed. Review this run manually.` }).where(eq(hvSubagentRuns.id, current.id)).run();
+                await this.database.documents(async (tx) => { const doc = await tx.doc(SubagentRunDoc, current.id, null); if (doc.value) { doc.value.result = `${current.result}\nCompletion reporting failed. Review this run manually.`; await putSubagentRun(tx, doc.value); } });
               }
               await this.reported(current.id);
             }
           }
         }));
       }
-      const inboxes = await this.db.selectDistinct({ agentId: hvWorkerRequests.agentId, id: hvWorkerRequests.subagentId }).from(hvWorkerRequests).where(and(isNull(hvWorkerRequests.runId), isNull(hvWorkerRequests.discardedReason))).all();
+      const inboxes = await this.database.documents(async (tx) => (await Promise.all((await listAgents(tx)).map(async (agent) => (await tx.doc(AgentRunLifecycleDoc, agent.id, null)).pendingWorkerIds.map((id) => ({ agentId: agent.id, id }))))).flat());
       for (const inbox of inboxes) {
         if (this.stopping || this.draining) return;
-        if (recoveryFailed.has(inbox.agentId) || this.host.signal(inbox.agentId).aborted || !await agentExecutable(this.database, inbox.agentId)) continue;
+        if (this.host.signal(inbox.agentId).aborted || !await agentExecutable(this.database, inbox.agentId)) continue;
         await this.schedulerItem(inbox.agentId, inbox.id, undefined, () => this.serial(inbox.agentId, () => this.drainInbox(inbox.agentId, inbox.id, now)));
       }
-      const due = await this.db.select().from(hvSubagents).where(and(eq(hvSubagents.enabled, true), eq(hvSubagents.archived, false), lte(hvSubagents.nextRunAt, now))).all();
+      const due = (await this.allDefinitions()).filter((row) => row.enabled && !row.archived && row.nextRunAt !== null && row.nextRunAt <= now);
       for (const row of due) {
         if (this.stopping || this.draining) return;
-        if (recoveryFailed.has(row.agentId) || this.host.signal(row.agentId).aborted || !await agentExecutable(this.database, row.agentId)) continue;
+        if (this.host.signal(row.agentId).aborted || !await agentExecutable(this.database, row.agentId)) continue;
         await this.schedulerItem(row.agentId, row.id, undefined, () => this.schedule(row, now));
       }
-      this.schedulerError = recoveryFailed.size ? "Parked-task cleanup is pending. Affected Agents will retry cancellation, not assignments." : null;
+      this.schedulerError = null;
     }).catch((error: unknown) => {
       this.schedulerError = "Subagent scheduler encountered an error. It will retry; persisted assignments are retained.";
       this.log?.error(error, "Subagent scheduler encountered an error");
@@ -1190,7 +1093,7 @@ export class SubagentService {
       this.log?.warn({ err: error, agentId, subagentId, runId }, "Sub-agent scheduler item deferred");
       this.admit();
       this.admitAgent(agentId);
-      if (!this.database.available || sqliteFailure(error) || (error instanceof Error && error.name === "AbortError")) throw error;
+      if (!this.database.available || (error instanceof Error && error.name === "AbortError")) throw error;
       // Recheck after asynchronous work: deletion/disablement can race admission.
       if (!await agentExecutable(this.database, agentId)) throw error;
     }
@@ -1206,16 +1109,16 @@ export class SubagentService {
         try { await this.validateModel(binding.userId, row, row.thinkingLevel); }
         catch (error) { if (!(error instanceof AgentError)) throw error; reason = error.message; }
       }
-      if (!reason && binding && await this.recoveryPending(row.agentId, row.id, binding)) reason = "Worker cancellation is still pending.";
       if (!reason) subagentInput(row);
-      const run = await this.database.appTransaction(async (db, tx) => {
-        const running = await db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, row.agentId), inArray(hvSubagentRuns.status, active))).all();
+      const run = await this.database.documents(async (tx) => {
+        const running = (await readActiveSubagentRuns(tx, row.agentId));
         if (running.some((run) => run.subagentId === row.id && run.parentRunId === null)) reason = "Worker already has an active assignment.";
         else if (running.filter((run) => run.phase === "executing" || run.phase === "settled").length >= 4) reason = "Agent already has four active workers.";
         // Advance the candle cursor and persist its intent atomically. Dispatch
         // is separately idempotent, so a crash cannot lose or duplicate the run.
-        await db.update(hvSubagents).set({ nextRunAt: nextCandleRun(now, row.schedule, row.delaySeconds) }).where(eq(hvSubagents.id, row.id)).run();
-        const admitted = (await db.insert(hvSubagentRuns).values({ id: randomUUID(), agentId: row.agentId, subagentId: row.id, requestId: `schedule:${row.id}:${row.nextRunAt}`, source: "schedule", task: `Scheduled ${row.schedule} assignment. UTC candle close: ${new Date(row.nextRunAt! - row.delaySeconds * 1000).toISOString()}. endMs: ${row.nextRunAt! - row.delaySeconds * 1000} (UTC milliseconds, exclusive closed-candle end).\n\nCarry out your responsibilities according to your instructions.`, config: row, status: reason ? "skipped" : "queued", phase: reason ? "settled" : "executing", deadlineAt: now + row.timeoutSeconds * 1000, result: reason, createdAt: now, finishedAt: reason ? now : null, reportedAt: reason ? now : null }).returning().all())[0]!;
+        await putSubagentDefinition(tx, { ...row, nextRunAt: nextCandleRun(now, row.schedule, row.delaySeconds) });
+        const admitted = newRun({ id: randomUUID(), agentId: row.agentId, subagentId: row.id, requestId: `schedule:${row.id}:${row.nextRunAt}`, source: "schedule", task: `Scheduled ${row.schedule} assignment. UTC candle close: ${new Date(row.nextRunAt! - row.delaySeconds * 1000).toISOString()}. endMs: ${row.nextRunAt! - row.delaySeconds * 1000} (UTC milliseconds, exclusive closed-candle end).\n\nCarry out your responsibilities according to your instructions.`, config: row, status: reason ? "skipped" : "queued", phase: reason ? "settled" : "executing", deadlineAt: now + row.timeoutSeconds * 1000, result: reason, createdAt: now, finishedAt: reason ? now : null, reportedAt: reason ? now : null });
+        await putSubagentRun(tx, admitted);
         if (!reason) await this.execution.snapshotRunTx(tx, admitted);
         return admitted;
       });
@@ -1224,6 +1127,8 @@ export class SubagentService {
       if (run.status === "queued" && binding) await this.dispatch(binding, run);
     });
   }
+  private allDefinitions() { return this.database.documents(async (tx) => (await Promise.all((await listAgents(tx)).map((agent) => readSubagentDefinitions(tx, agent.id)))).flat()); }
+  private allRuns() { return this.database.documents(async (tx) => (await Promise.all((await listAgents(tx)).map((agent) => readRecoverableSubagentRuns(tx, agent.id)))).flat()); }
   drain() {
     if (this.draining) return this.draining;
     this.ready = false;

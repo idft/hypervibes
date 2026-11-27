@@ -1,4 +1,4 @@
 {
   "extends": "./tsconfig.server.json",
-  "include": ["src/**/*.ts", "src/**/*.tsx", "vite.app.config.ts", "vitest.server.config.ts", "drizzle.config.ts"]
+  "include": ["src/**/*.ts", "src/**/*.tsx", "vite.app.config.ts", "vitest.server.config.ts"]
 }

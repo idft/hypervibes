@@ -1,25 +1,25 @@
+import { copyDocumentValue } from "../db/document-value.js";
 import { SharedHyperliquidFeeds } from "./shared-feeds.js";
 import { MarketCharts } from "./market-charts.js";
 import { loadMarketSnapshot } from "./market-snapshot.js";
 import type { TradingAuthority } from "./orders/order-service.js";
-import { hvWalletAddresses } from "../db/auth-schema.js";
+import { readAuthRecords } from "../db/auth-schema.js";
 import { HttpTransport, InfoClient } from "@nktkas/hyperliquid";
 import { loadAccountStatus } from "./account-status.js";
 import { loadTradingCapacity, type TradingCapacity } from "./trading-capacity.js";
-import { observeHostRisk } from "./orders/risk-settings.js";
+import { RiskSettingsService } from "./orders/risk-settings.js";
 import type { JournalService } from "./journal-service.js";
 import type { ChartFillRange } from "../charts/trading-contracts.js";
 import { loadAgentDashboard, type AgentDashboard } from "./agent-dashboard.js";
 import { LiveDashboards, type AccountFeedFactory } from "./live-dashboard.js";
 import { agentId } from "../agents/agent-input.js";
-import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { defineDocFamily } from "@earendil-works/pi-durable";
 import { privateKeyToAccount } from "viem/accounts";
 import type { EncryptionKeySetting } from "../config.js";
 import type { ApplicationDatabase } from "../db/shared-database.js";
 import type { FastifyBaseLogger } from "fastify";
-import { hvAgents } from "../db/agent-schema.js";
-import { hvRiskSettings } from "../db/risk-schema.js";
-import { hvHyperliquidSettings, type HyperliquidSettingsRow } from "../db/exchange-schema.js";
+import { getAgent, listAgents } from "../db/agent-schema.js";
+import { type HyperliquidSettingsRow } from "../db/exchange-schema.js";
 import {
   accountModeError,
   loadOwnedTradingAccounts,
@@ -49,6 +49,11 @@ import {
   validApproveBuilderFeeAction,
   type SignedAction,
 } from "./signing.js";
+
+export const HyperliquidSettingsDocument = defineDocFamily<{ value: HyperliquidSettingsRow | null }, null>({
+  kind: "hyperliquid-settings", version: 1, scope: "session", family: true,
+  initial: () => ({ value: null }), checkpointWhen: () => true,
+});
 
 export interface AuthenticatedWallet {
   id: string;
@@ -148,8 +153,9 @@ export class HyperliquidService {
     const reconciliation = this.reconcileChain.then(async () => {
       if (this.stopped) return;
       try {
-        const rows = await this.db.select({ address: hvAgents.tradingAccountAddress }).from(hvAgents)
-          .where(and(isNotNull(hvAgents.tradingAccountAddress), sql`${hvAgents.state} NOT IN ('stopping', 'stopped')`)).all();
+        const rows = await this.db.documents(async (tx) => (await listAgents(tx))
+          .filter((agent) => agent.tradingAccountAddress && agent.state !== "stopping" && agent.state !== "stopped")
+          .map((agent) => ({ address: agent.tradingAccountAddress })));
         if (this.stopped) return;
         const addresses = rows.flatMap((row) => row.address ? [row.address] : []);
         await this.journal?.reconcile(addresses);
@@ -177,8 +183,8 @@ export class HyperliquidService {
   }
 
   private async dashboardAccount(userId: string, id: string) {
-    const agent = await this.db.select().from(hvAgents).where(and(eq(hvAgents.id, agentId(id)), eq(hvAgents.userId, userId))).get();
-    if (!agent) throw new HyperliquidError("Agent not found", 404);
+    const agent = await this.db.documents((tx) => getAgent(tx, agentId(id)));
+    if (!agent || agent.userId !== userId) throw new HyperliquidError("Agent not found", 404);
     if (agent.state === "stopping" || agent.state === "stopped") throw new HyperliquidError("Agent is being deleted", 409);
     if (!agent.tradingAccountAddress) throw new HyperliquidError("Agent is missing its required Hyperliquid account", 409);
     return agent.tradingAccountAddress;
@@ -186,9 +192,9 @@ export class HyperliquidService {
 
   /** Internal Agent-bound research capability; no exchange mutation or signing. */
   async catchUpJournal(id: string, end: number, signal?: AbortSignal) {
-    const agent = await this.db.select({ account: hvAgents.tradingAccountAddress }).from(hvAgents).where(and(eq(hvAgents.id, id), sql`${hvAgents.state} NOT IN ('stopping', 'stopped')`)).get();
-    if (!agent?.account) throw new HyperliquidError("Agent has no trading account", 409);
-    return this.journal ? this.journal.ensureThrough(agent.account, end, signal) : { attempted: false, limitation: "Journal synchronization is unavailable" };
+    const agent = await this.db.documents((tx) => getAgent(tx, id));
+    if (!agent?.tradingAccountAddress || agent.state === "stopping" || agent.state === "stopped") throw new HyperliquidError("Agent has no trading account", 409);
+    return this.journal ? this.journal.ensureThrough(agent.tradingAccountAddress, end, signal) : { attempted: false, limitation: "Journal synchronization is unavailable" };
   }
 
   async agentTradingAccount(userId: string, id: string) {
@@ -200,10 +206,10 @@ export class HyperliquidService {
   async orderAuthority(userId: string, id: string, signal: AbortSignal, needsBuilder: boolean): Promise<TradingAuthority> {
     const account = (await this.agentTradingAccount(userId, id))?.toLowerCase();
     if (!account) throw new HyperliquidError("Assign a trading account first.", 409);
-    const wallets = await this.db.select().from(hvWalletAddresses).where(eq(hvWalletAddresses.userId, userId)).all();
+    const wallets = await this.db.documents(async (tx) => readAuthRecords(tx, "hvWalletAddresses", { field: "userId", value: userId }));
     const primary = wallets.filter((wallet) => wallet.isPrimary);
     const wallet = primary.length === 1 ? primary[0] : wallets.length === 1 ? wallets[0] : undefined;
-    if (!wallet || !/^0x[0-9a-fA-F]{40}$/.test(wallet.address)) throw new HyperliquidError("A unique owner wallet is required for order signing.", 409);
+    if (!wallet || (typeof wallet.address !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(wallet.address))) throw new HyperliquidError("A unique owner wallet is required for order signing.", 409);
     const owner = wallet.address.toLowerCase() as `0x${string}`;
     const info = new InfoClient({ transport: this.transport });
     const role = await info.userRole({ user: account as `0x${string}` }, signal);
@@ -238,15 +244,7 @@ export class HyperliquidService {
     const address = await this.dashboardAccount(userId, boundId);
     const [capacity, hostRisk] = await Promise.all([
       loadTradingCapacity(this.transport, address, instrument, signal),
-      // Raw SQL expressions bypass Drizzle's boolean/JSON coercion. Validate the
-      // persisted representation, including malformed values, before hashing it.
-      observeHostRisk(boundId, () => this.db.select({
-        trading_enabled: sql<unknown>`${hvRiskSettings.tradingEnabled}`,
-        allowed_instruments: sql<unknown>`${hvRiskSettings.allowedInstruments}`,
-        max_order_notional: sql<unknown>`${hvRiskSettings.maxOrderNotional}`,
-        max_total_notional: sql<unknown>`${hvRiskSettings.maxTotalNotional}`,
-        updated_at: sql<unknown>`${hvRiskSettings.updatedAt}`,
-      }).from(hvRiskSettings).where(eq(hvRiskSettings.agentId, boundId)).get()),
+      new RiskSettingsService(this.db).observe(boundId),
     ]);
     signal?.throwIfAborted();
     return { ...capacity, hostRisk };
@@ -326,16 +324,25 @@ export class HyperliquidService {
   }
 
   async settings(userId: string): Promise<HyperliquidSettingsRow | undefined> {
-    return this.db.select().from(hvHyperliquidSettings).where(eq(hvHyperliquidSettings.userId, userId)).get();
+    return this.db.documents(async (tx) => copyDocumentValue((await tx.doc(HyperliquidSettingsDocument, userId, null)).value) ?? undefined);
   }
 
   private async ensureSettings(userId: string): Promise<HyperliquidSettingsRow> {
-    const now = Date.now();
-    await this.db.insert(hvHyperliquidSettings).values({ userId, createdAt: now, updatedAt: now })
-      .onConflictDoNothing({ target: hvHyperliquidSettings.userId }).run();
-    const row = await this.settings(userId);
-    if (!row) throw new HyperliquidError("Unable to store Hyperliquid settings", 503);
-    return row;
+    return this.db.documents(async (tx) => {
+      const doc = await tx.doc(HyperliquidSettingsDocument, userId, null);
+      const now = Date.now();
+      doc.value ??= { userId, apiWalletAddress: null, privateKeyCiphertext: null, privateKeyKeyId: null,
+        apiWalletApprovedAt: null, apiWalletExpiresAt: null, apiWalletExpiryCheckedAt: null,
+        builderFeeTenthsOfBp: 0, builderFeeApprovedAt: null, createdAt: now, updatedAt: now };
+      return copyDocumentValue(doc.value);
+    });
+  }
+
+  private async updateSettings(userId: string, patch: Partial<HyperliquidSettingsRow>, predicate: (row: HyperliquidSettingsRow) => boolean = () => true) {
+    await this.db.documents(async (tx) => {
+      const doc = await tx.doc(HyperliquidSettingsDocument, userId, null);
+      if (doc.value && predicate(doc.value)) Object.assign(doc.value, patch);
+    });
   }
 
   /** True when the trading signer exists, is approved and not known-expired. */
@@ -375,15 +382,15 @@ export class HyperliquidService {
     const row = await this.ensureSettings(userId);
     if (row.apiWalletAddress === address) throw new HyperliquidError("Use a fresh trading signer address.");
     const ciphertext = encryptSecret(this.encryptionKey as EncryptionKey, privateKey);
-    await this.db.update(hvHyperliquidSettings).set({
+    await this.updateSettings(userId, {
       apiWalletAddress: address,
-      privateKeyCiphertext: Buffer.from(ciphertext),
+      privateKeyCiphertext: Buffer.from(ciphertext).toString("base64"),
       privateKeyKeyId: this.encryptionKey.id,
       apiWalletApprovedAt: null,
       apiWalletExpiresAt: null,
       apiWalletExpiryCheckedAt: null,
       updatedAt: Date.now(),
-    }).where(eq(hvHyperliquidSettings.userId, userId)).run();
+    });
     return address;
   }
 
@@ -401,17 +408,12 @@ export class HyperliquidService {
       throw new HyperliquidError(exchangeErrorMessage(exchange), 502);
     }
     const now = Date.now();
-    await this.db.update(hvHyperliquidSettings).set({
+    await this.updateSettings(user.id, {
       apiWalletApprovedAt: now,
       apiWalletExpiresAt: now + API_WALLET_APPROVAL_MS,
       apiWalletExpiryCheckedAt: now,
       updatedAt: now,
-    }).where(and(
-      eq(hvHyperliquidSettings.userId, user.id),
-      isNotNull(hvHyperliquidSettings.apiWalletAddress),
-      isNotNull(hvHyperliquidSettings.privateKeyCiphertext),
-      isNotNull(hvHyperliquidSettings.privateKeyKeyId),
-    )).run();
+    }, (row) => Boolean(row.apiWalletAddress && row.privateKeyCiphertext && row.privateKeyKeyId));
     const approved = await this.settings(user.id);
     if (!approved?.apiWalletApprovedAt) throw new HyperliquidError("Trading signer approval conflict", 409);
   }
@@ -424,18 +426,17 @@ export class HyperliquidService {
     }
     await this.relayBuilderFee(user, request, maxFeeRate);
     await this.ensureSettings(user.id);
-    await this.db.update(hvHyperliquidSettings).set({
+    await this.updateSettings(user.id, {
       builderFeeTenthsOfBp: feeBps * BUILDER_FEE_BPS_TO_TENTHS,
       builderFeeApprovedAt: Date.now(),
       updatedAt: Date.now(),
-    }).where(eq(hvHyperliquidSettings.userId, user.id)).run();
+    });
   }
 
   /** Relays a main-wallet-signed builder-fee revocation. */
   async cancelBuilderFee(user: AuthenticatedWallet, request: unknown): Promise<void> {
     await this.relayBuilderFee(user, request, REVOKED_BUILDER_FEE_RATE);
-    await this.db.update(hvHyperliquidSettings).set({ builderFeeApprovedAt: null, updatedAt: Date.now() })
-      .where(eq(hvHyperliquidSettings.userId, user.id)).run();
+    await this.updateSettings(user.id, { builderFeeApprovedAt: null, updatedAt: Date.now() });
   }
 
   private async relayBuilderFee(user: AuthenticatedWallet, request: unknown, maxFeeRate: string): Promise<void> {
@@ -472,16 +473,13 @@ export class HyperliquidService {
       const covered = tenths > 0 && remote >= tenths;
       if (tenths !== saved) {
         await this.ensureSettings(user.id);
-        await this.db.update(hvHyperliquidSettings).set({ builderFeeTenthsOfBp: tenths, updatedAt: Date.now() })
-          .where(eq(hvHyperliquidSettings.userId, user.id)).run();
+        await this.updateSettings(user.id, { builderFeeTenthsOfBp: tenths, updatedAt: Date.now() });
       }
       if (covered && !row?.builderFeeApprovedAt) {
         await this.ensureSettings(user.id);
-        await this.db.update(hvHyperliquidSettings).set({ builderFeeApprovedAt: Date.now(), updatedAt: Date.now() })
-          .where(and(eq(hvHyperliquidSettings.userId, user.id), isNull(hvHyperliquidSettings.builderFeeApprovedAt))).run();
+        await this.updateSettings(user.id, { builderFeeApprovedAt: Date.now(), updatedAt: Date.now() }, (row) => row.builderFeeApprovedAt === null);
       } else if (!covered && row?.builderFeeApprovedAt) {
-        await this.db.update(hvHyperliquidSettings).set({ builderFeeApprovedAt: null, updatedAt: Date.now() })
-          .where(and(eq(hvHyperliquidSettings.userId, user.id), isNotNull(hvHyperliquidSettings.builderFeeApprovedAt))).run();
+        await this.updateSettings(user.id, { builderFeeApprovedAt: null, updatedAt: Date.now() }, (row) => row.builderFeeApprovedAt !== null);
       }
       const feeBps = tenths > 0 && tenths % BUILDER_FEE_BPS_TO_TENTHS === 0
         ? Math.min(Math.max(tenths / BUILDER_FEE_BPS_TO_TENTHS, MIN_BUILDER_FEE_BPS), MAX_BUILDER_FEE_BPS)
@@ -506,11 +504,9 @@ export class HyperliquidService {
       loadOwnedTradingAccounts(this.transport, user.walletAddress, { includeCapacity: false }),
       this.reconcileBuilderFee(user),
     ]);
-    const assignments = await this.db.select({
-      address: hvAgents.tradingAccountAddress,
-      agentId: hvAgents.id,
-      agentName: hvAgents.name,
-    }).from(hvAgents).where(isNotNull(hvAgents.tradingAccountAddress)).all();
+    const assignments = await this.db.documents(async (tx) => (await listAgents(tx))
+      .filter((agent) => agent.tradingAccountAddress !== null)
+      .map((agent) => ({ address: agent.tradingAccountAddress, agentId: agent.id, agentName: agent.name })));
     const assignmentFor = (address: string) => assignments
       .find((assignment) => assignment.address?.toLowerCase() === address.toLowerCase());
 
@@ -560,11 +556,9 @@ export class HyperliquidService {
       this.settings(user.id),
       loadOwnedTradingAccounts(this.transport, user.walletAddress, { includeCapacity: true }),
     ]);
-    const assignments = await this.db.select({
-      address: hvAgents.tradingAccountAddress,
-      agentId: hvAgents.id,
-      agentName: hvAgents.name,
-    }).from(hvAgents).where(isNotNull(hvAgents.tradingAccountAddress)).all();
+    const assignments = await this.db.documents(async (tx) => (await listAgents(tx))
+      .filter((agent) => agent.tradingAccountAddress !== null)
+      .map((agent) => ({ address: agent.tradingAccountAddress, agentId: agent.id, agentName: agent.name })));
     const assignmentFor = (address: string) => assignments
       .find((assignment) => assignment.address?.toLowerCase() === address.toLowerCase());
     const mainAssignment = assignmentFor(accounts.mainAddress);
@@ -612,7 +606,7 @@ export class HyperliquidService {
       throw new HyperliquidError("The stored trading signer uses an unknown encryption key.", 409);
     }
     try {
-      return decryptSecret(this.encryptionKey as EncryptionKey, new Uint8Array(row.privateKeyCiphertext));
+      return decryptSecret(this.encryptionKey as EncryptionKey, Buffer.from(row.privateKeyCiphertext, "base64"));
     } catch {
       throw new HyperliquidError("The stored trading signer could not be decrypted.", 409);
     }

@@ -35,6 +35,20 @@ test("package scripts build compiled releases and expose a build-free executable
   assert.ok(packageJson.devDependencies.tsx);
 });
 
+test("document-only releases omit application SQL tooling and build resources", async () => {
+  for (const dependencies of [packageJson.dependencies, packageJson.devDependencies]) {
+    for (const name of ["@better-auth/drizzle-adapter", "drizzle-orm", "drizzle-kit", "auth"]) {
+      assert.equal(dependencies[name], undefined, name);
+    }
+  }
+  assert.equal(packageJson.scripts["generate:auth"], undefined);
+  assert.equal(packageJson.scripts["generate:migrations"], undefined);
+  assert.doesNotMatch(packageJson.scripts["lint:server"], /drizzle/);
+  const builder = await readFile(new URL("./build-server.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(builder, /migrations/);
+  assert.match(builder, /indicators\/builtins/);
+});
+
 test("startup rebuilds and stops after a failed build or Node.js check", async () => {
   const directory = await mkdtemp(join(tmpdir(), "hypervibes-startup-"));
   try {

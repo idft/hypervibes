@@ -1,5 +1,8 @@
-import { randomUUID } from "node:crypto";
-import type { SqliteExecutor } from "@earendil-works/pi-durable/storage/sqlite";
+import { copyDocumentValue } from "../db/document-value.js";
+import { memoryDocuments } from "./documents.js";
+import { getAgent } from "../db/agent-schema.js";
+import { readSubagentDefinitions } from "../agents/subagent-documents.js";
+import { defineDocFamily, type Tx } from "@earendil-works/pi-durable";
 import { AgentError } from "../agents/agent-input.js";
 import type { SharedDatabase } from "../db/shared-database.js";
 import { insightMutation, insightScope, type InsightScope, type InsightSnapshot } from "./insight-contracts.js";
@@ -7,99 +10,88 @@ import { memoryRef, parseMemoryRef, timestamp } from "./memory-contracts.js";
 import { assertActiveActor, operationReplay, requestHash, saveOperation, type MemoryActor, type MemoryAuthorization } from "./operations.js";
 import { fields, integer } from "./validation.js";
 
-interface SetRow { id: string; current_version: number }
-export interface InsightRevision extends InsightSnapshot {
+export type InsightRevision = {
+  scope: InsightScope; version: number; content: string;
   operation: "append" | "replace"; reason: string; createdAt: number; evidenceRefs: string[];
   userId: string | null; producerSubagentId: string | null; sourceRunId: string | null;
 }
-interface RevisionRow {
-  version: number; content: string; operation: "append" | "replace"; reason: string; created_at: number;
-  actor_user_id: string | null; producer_subagent_id: string | null; source_run_id: string | null;
-}
+export const insightDocuments = defineDocFamily({kind: "hv.insights",scope: "session",family: true,version: 1,initial: (_seed: null): {revisions: InsightRevision[]} => { void _seed; return {revisions: []}; },checkpointWhen: () => true});
 export class InsightConflict extends AgentError {
   constructor(readonly currentVersion: number) { super(`Insights changed to v${currentVersion}; reread and reconcile your draft`, 409); }
 }
 export class InsightService {
   constructor(private readonly db: SharedDatabase, private readonly authorize: MemoryAuthorization, private readonly clock: () => number = Date.now) {}
-  private async checkScope(tx: SqliteExecutor, agentId: string, scope: InsightScope) {
-    const owner = await tx.get("SELECT id FROM hv_agents WHERE id=?", agentId);
-    if (!owner) throw new AgentError("Agent not found", 404);
-    if (scope.kind === "worker" && !await tx.get("SELECT id FROM hv_subagents WHERE agent_id=? AND id=? AND kind='worker'", agentId, scope.subagentId)) throw new AgentError("Worker not found in this Agent", 404);
+  private async checkScope(tx: Tx, agentId: string, scope: InsightScope) {
+    if (!await getAgent(tx,agentId)) throw new AgentError("Agent not found",404);
+    if (scope.kind === "worker" && !(await readSubagentDefinitions(tx,agentId)).some(row => row.id === scope.subagentId && row.kind === "worker")) throw new AgentError("Worker not found in this Agent",404);
   }
-  private set(tx: SqliteExecutor, agentId: string, scope: InsightScope) {
-    return tx.get<SetRow>("SELECT id,current_version FROM hv_insight_sets WHERE agent_id=? AND scope_kind=? AND subagent_id IS ?", agentId, scope.kind, scope.kind === "worker" ? scope.subagentId : null);
+  private set(tx: Tx, agentId: string, scope: InsightScope) {
+    return tx.doc(insightDocuments,JSON.stringify([agentId,scope.kind,scope.kind === "worker" ? scope.subagentId : null]),null);
   }
-  /** Can be used inside the owning admission transaction, without re-entering the queue. */
-  async snapshotTx(tx: SqliteExecutor, agentId: string, scope: InsightScope): Promise<InsightSnapshot> {
-    await this.checkScope(tx, agentId, scope);
-    const set = await this.set(tx, agentId, scope);
-    if (!set || set.current_version === 0) return { scope, version: 0, content: "" };
-    const row = await tx.get<{ content: string }>("SELECT content FROM hv_insight_revisions WHERE agent_id=? AND set_id=? AND version=?", agentId, set.id, set.current_version);
-    if (!row) throw new Error("Insight head has no revision");
-    return { scope, version: set.current_version, content: row.content };
+  async snapshotTx(tx: Tx, agentId: string, scope: InsightScope): Promise<InsightSnapshot> {
+    await this.checkScope(tx,agentId,scope);
+    const row = (await this.set(tx,agentId,scope)).revisions.at(-1);
+    return {scope,version: row?.version ?? 0,content: row?.content ?? ""};
   }
   current(agentId: string, value: unknown) {
     const scope = insightScope(value);
-    return this.db.transaction((tx) => this.snapshotTx(tx, agentId, scope));
+    return this.db.documents((tx) => this.snapshotTx(tx, agentId, scope));
   }
   append(actor: MemoryActor, key: string, input: unknown) { return this.mutate(actor, key, "append", input); }
   replace(actor: MemoryActor, key: string, input: unknown) { return this.mutate(actor, key, "replace", input); }
   private async mutate(actor: MemoryActor, key: string, operation: "append" | "replace", value: unknown) {
     const input = insightMutation(value, operation), kind = operation === "append" ? "append_insight" : "replace_insights";
     const hash = requestHash(actor, kind, input);
-    return this.db.transaction(async (tx) => {
+    return this.db.documents(async (tx) => {
       const replay = await operationReplay<{ scope: InsightScope; version: number }>(tx, actor, key, kind, hash);
       if (replay) return replay;
       const now = timestamp(this.clock());
       await assertActiveActor(tx, actor);
       await this.authorize(tx, actor, kind, input.scope.kind === "worker" ? input.scope.subagentId : null);
       await this.checkScope(tx, actor.agentId, input.scope);
-      let set = await this.set(tx, actor.agentId, input.scope);
-      if (!set) {
-        set = { id: randomUUID(), current_version: 0 };
-        await tx.run("INSERT INTO hv_insight_sets(id,agent_id,scope_kind,subagent_id,current_version,updated_at) VALUES (?,?,?,?,0,?)", set.id, actor.agentId, input.scope.kind, input.scope.kind === "worker" ? input.scope.subagentId : null, now);
-      }
-      if (operation === "replace" && set.current_version !== input.expectedVersion) throw new InsightConflict(set.current_version);
+      const set = await this.set(tx,actor.agentId,input.scope), previous = set.revisions.at(-1);
+      const currentVersion = previous?.version ?? 0;
+      if (operation === "replace" && currentVersion !== input.expectedVersion) throw new InsightConflict(currentVersion);
       let content = input.content;
       const refs = new Set(input.evidenceRefs.map(parseMemoryRef));
-      if (operation === "append" && set.current_version > 0) {
-        const previous = await tx.get<{ content: string }>("SELECT content FROM hv_insight_revisions WHERE agent_id=? AND set_id=? AND version=?", actor.agentId, set.id, set.current_version);
-        if (!previous) throw new Error("Insight head has no revision");
+      if (operation === "append" && previous) {
         content = previous.content ? `${previous.content}\n\n---\n\n${content}` : content;
-        const inherited = await tx.all<{ memory_number: number }>("SELECT memory_number FROM hv_insight_revision_memories WHERE agent_id=? AND set_id=? AND version=?", actor.agentId, set.id, set.current_version);
-        for (const ref of inherited) refs.add(ref.memory_number);
+        for (const ref of previous.evidenceRefs) refs.add(parseMemoryRef(ref));
       }
-      if (content.length > 8000) throw new AgentError("Insight document exceeds 8,000 characters; reread and consolidate using replace", 409);
-      for (const ref of refs) if (!await tx.get("SELECT number FROM hv_memories WHERE agent_id=? AND number=?", actor.agentId, ref)) throw new AgentError("Evidence memory not found in this Agent", 404);
-      const version = integer(set.current_version + 1, 1, Number.MAX_SAFE_INTEGER - 1, "insight version");
-      await tx.run("INSERT INTO hv_insight_revisions(agent_id,set_id,version,content,operation,reason,created_at,actor_user_id,producer_subagent_id,source_run_id,conversation_id,tool_task_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", actor.agentId, set.id, version, content, operation, input.reason, now, actor.userId, actor.subagentId, actor.runId, actor.conversationId, actor.toolTaskId);
-      for (const ref of refs) await tx.run("INSERT INTO hv_insight_revision_memories(agent_id,set_id,version,memory_number) VALUES (?,?,?,?)", actor.agentId, set.id, version, ref);
-      await tx.run("UPDATE hv_insight_sets SET current_version=?,updated_at=? WHERE agent_id=? AND id=?", version, now, actor.agentId, set.id);
+      if (content.length > 8000) throw new AgentError("Insight document exceeds 8,000 characters; reread and consolidate using replace",409);
+      const memories = (await tx.doc(memoryDocuments,actor.agentId,null)).publications;
+      for (const ref of refs) if (!memories.some(row => row.number === ref)) throw new AgentError("Evidence memory not found in this Agent",404);
+      const version = integer(currentVersion+1,1,Number.MAX_SAFE_INTEGER-1,"insight version");
+      set.revisions.push({scope: input.scope,version,content,operation,reason: input.reason,createdAt: now,userId: actor.userId,producerSubagentId: actor.subagentId,sourceRunId: actor.runId,evidenceRefs: [...refs].sort((a,b) => a-b).map(memoryRef)});
       return saveOperation(tx, actor, key, kind, hash, { scope: input.scope, version }, now);
     });
   }
   async revision(agentId: string, value: unknown, version: number): Promise<InsightRevision> {
     const scope = insightScope(value);
     integer(version, 1, Number.MAX_SAFE_INTEGER - 1, "revision version");
-    return this.db.transaction(async (tx) => {
+    return this.db.documents(async (tx) => {
       await this.checkScope(tx, agentId, scope);
       const set = await this.set(tx, agentId, scope);
-      const row = set && await tx.get<RevisionRow>("SELECT * FROM hv_insight_revisions WHERE agent_id=? AND set_id=? AND version=?", agentId, set.id, version);
-      if (!set || !row) throw new AgentError("Insight revision not found", 404);
-      const refs = await tx.all<{ memory_number: number }>("SELECT memory_number FROM hv_insight_revision_memories WHERE agent_id=? AND set_id=? AND version=? ORDER BY memory_number", agentId, set.id, version);
-      return { scope, version, content: row.content, operation: row.operation, reason: row.reason, createdAt: row.created_at, userId: row.actor_user_id, producerSubagentId: row.producer_subagent_id, sourceRunId: row.source_run_id, evidenceRefs: refs.map((ref) => memoryRef(ref.memory_number)) };
+      const row = set.revisions.find(row => row.version === version);
+      if (!row) throw new AgentError("Insight revision not found",404);
+      return copyDocumentValue(row);
     });
   }
   async history(agentId: string, value: unknown, options: unknown = {}) {
     const scope = insightScope(value), input = fields(options, ["beforeVersion", "limit"]);
     const before = input.beforeVersion === undefined ? Number.MAX_SAFE_INTEGER : integer(input.beforeVersion, 1, Number.MAX_SAFE_INTEGER, "history cursor");
     const limit = input.limit === undefined ? 25 : integer(input.limit, 1, 25, "history page size");
-    return this.db.transaction(async (tx) => {
+    return this.db.documents(async (tx) => {
       await this.checkScope(tx, agentId, scope);
       const set = await this.set(tx, agentId, scope);
-      const rows = set ? await tx.all<Omit<RevisionRow, "content">>("SELECT version,operation,reason,created_at,actor_user_id,producer_subagent_id,source_run_id FROM hv_insight_revisions WHERE agent_id=? AND set_id=? AND version<? ORDER BY version DESC LIMIT ?", agentId, set.id, before, limit + 1) : [];
-      const items = rows.slice(0, limit).map((row) => ({ scope, version: row.version, operation: row.operation, reason: row.reason, createdAt: row.created_at, userId: row.actor_user_id, producerSubagentId: row.producer_subagent_id, sourceRunId: row.source_run_id }));
-      return { items, nextBeforeVersion: rows.length > limit ? items.at(-1)!.version : null };
+      const rows = set.revisions.filter(row => row.version < before).sort((a,b) => b.version-a.version).slice(0,limit+1);
+      const items = rows.slice(0,limit).map(row => ({scope: row.scope,version: row.version,operation: row.operation,reason: row.reason,createdAt: row.createdAt,userId: row.userId,producerSubagentId: row.producerSubagentId,sourceRunId: row.sourceRunId}));
+      return { items: copyDocumentValue(items), nextBeforeVersion: rows.length > limit ? items.at(-1)!.version : null };
     });
   }
+}
+
+export async function deleteInsightDocuments(tx: Tx, agentId: string, workerIds: string[]) {
+  await tx.retireDoc(insightDocuments,JSON.stringify([agentId,"agent",null]));
+  for (const workerId of workerIds) await tx.retireDoc(insightDocuments,JSON.stringify([agentId,"worker",workerId]));
 }

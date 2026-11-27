@@ -1,3 +1,8 @@
+import { copyDocumentValue } from "../db/document-value.js";
+import { getAgent } from "../db/agent-schema.js";
+import { journalRows, journalSyncs, journalAccount } from "../hyperliquid/journal-documents.js";
+import { orderDocuments } from "../hyperliquid/orders/order-store.js";
+import { memoryDocuments } from "./documents.js";
 import { Type } from "typebox";
 import type { SharedDatabase } from "../db/shared-database.js";
 import { AgentError } from "../agents/agent-input.js";
@@ -41,19 +46,15 @@ export async function executionAudit(db: SharedDatabase, agentId: string, value:
   const beforeTime = before ? timestamp(before.time) : end;
   if (before && (typeof before.id !== "string" || !before.id || before.id.length > 128)) throw new AgentError("Invalid audit cursor");
   const beforeId = before ? String(before.id) : "";
-  return db.transaction(async (tx) => {
-    const agent = await tx.get<{ account: string | null }>("SELECT trading_account_address AS account FROM hv_agents WHERE id=?", agentId);
-    if (!agent) throw new AgentError("Agent not found", 404);
-    const account = agent.account?.toLowerCase();
-    if (!account) throw new AgentError("Agent has no trading account", 409);
-    const sources = {
-      fills: { table: "hv_journal_entries", key: "id", time: "time", data: "data", where: "account=? AND kind='fill' AND active=1", owner: account },
-      requests: { table: "hv_order_requests", key: "id", time: "created_at", data: "input", where: "agent_id=? AND account=?", owner: agentId },
-      decisions: { table: "hv_memories", key: "CAST(number AS TEXT)", time: "created_at", data: "payload", where: "agent_id=? AND kind='decision'", owner: agentId },
-    };
-    const source = sources[section];
-    // Identifiers are host constants, never interpolated model input.
-    const rows = await tx.all<PageRow>(`SELECT ${source.key} AS id,${source.time} AS time,${source.data} AS data FROM ${source.table} WHERE ${source.where} AND ${source.time}>=? AND ${source.time}<? AND (${source.time}<? OR (${source.time}=? AND ${source.key}<?)) ORDER BY ${source.time} DESC,${source.key} DESC LIMIT ?`, source.owner, ...(section === "requests" ? [account] : []), start, end, beforeTime, beforeTime, beforeId, limit + 1);
+  return db.documents(async (tx) => {
+    const agent = await getAgent(tx,agentId);
+    if (!agent) throw new AgentError("Agent not found",404);
+    const account = agent.tradingAccountAddress?.toLowerCase();
+    if (!account) throw new AgentError("Agent has no trading account",409);
+    const requests = (await orderDocuments(tx)).filter(doc => doc.request?.agentId === agentId && doc.request.account === account);
+    const memories = (await tx.doc(memoryDocuments,agentId,null)).publications;
+    const inWindow = (row: {time: number; id: string}) => row.time >= start && row.time < end && (row.time < beforeTime || row.time === beforeTime && row.id < beforeId);
+    const rows: PageRow[] = section === "fills" ? (await journalRows(tx,account,row => row.kind === "fill" && row.active && inWindow(row),{descending: true,limit: limit+1})).rows : (section === "requests" ? requests.map(doc => ({id: doc.request!.id,time: doc.request!.createdAt,data: doc.request!.input})) : memories.filter(row => row.kind === "decision").map(row => ({id: String(row.number),time: row.created_at,data: row.payload}))).filter(inWindow).sort((a,b) => b.time-a.time || b.id.localeCompare(a.id)).slice(0,limit+1);
     const page = rows.slice(0, limit), tail = page.at(-1);
     const items: object[] = [];
     for (const row of page) {
@@ -62,19 +63,16 @@ export async function executionAudit(db: SharedDatabase, agentId: string, value:
         const [attribution] = await attributeFills(tx, agentId, account, [{ id: row.id, time: row.time, oid: event.raw?.oid === undefined ? null : String(event.raw.oid), cloid: event.raw?.cloid ?? null }]);
         items.push({ ...attribution, symbol: event.symbol ?? null, fill: event.fill ?? null, fee: event.fee ?? null, pnl: event.pnl ?? null });
       } else if (section === "requests") {
-        const request = await tx.get<{ requestId: string; kind: string }>("SELECT request_key AS requestId,kind FROM hv_order_requests WHERE agent_id=? AND id=?", agentId, row.id);
-        const origin = await tx.get("SELECT producer_subagent_id AS producerSubagentId,source_run_id AS sourceRunId,conversation_id AS conversationId,tool_task_id AS toolTaskId FROM hv_order_request_provenance WHERE agent_id=? AND request_id=?", agentId, row.id);
-        const actions = await tx.all("SELECT ordinal,state,updated_at AS updatedAt FROM hv_order_actions WHERE request_id=? ORDER BY ordinal LIMIT 101", row.id);
-        const orders = await tx.all<{ view: string }>("SELECT i.view FROM hv_order_items i JOIN hv_order_actions a ON a.id=i.action_id WHERE a.request_id=? ORDER BY a.ordinal,i.ordinal LIMIT 101", row.id);
-        items.push({ ...request, createdAt: row.time, input: JSON.parse(row.data) as object, origin: origin ?? null, actions: actions.slice(0, 100), orders: orders.slice(0, 100).map((item) => JSON.parse(item.view) as object), detailsTruncated: actions.length > 100 || orders.length > 100 });
+        const doc = requests.find(doc => doc.request!.id === row.id)!;
+        items.push({requestId: doc.request!.requestKey,kind: doc.request!.kind,createdAt: row.time,input: JSON.parse(row.data) as object,origin: doc.provenance ? {producerSubagentId: doc.provenance.producerSubagentId,sourceRunId: doc.provenance.sourceRunId,conversationId: doc.provenance.conversationId,toolTaskId: doc.provenance.toolTaskId} : null,actions: doc.actions.slice(0,100).map(({ordinal,state,updatedAt}) => ({ordinal,state,updatedAt})),orders: doc.items.slice(0,100).map(item => JSON.parse(item.view) as object),detailsTruncated: doc.actions.length > 100 || doc.items.length > 100});
       } else {
-        const decision = await tx.get("SELECT instrument,summary,producer_subagent_id AS producerSubagentId,source_run_id AS sourceRunId FROM hv_memories WHERE agent_id=? AND number=?", agentId, Number(row.id));
-        const linked = await tx.all<{ requestId: string }>("SELECT request_key AS requestId FROM hv_order_requests WHERE agent_id=? AND account=? AND json_extract(input,'$.decision_ref')=? ORDER BY created_at DESC,id DESC LIMIT 51", agentId, account, `m${row.id}`);
-        items.push({ ...decision, ref: `m${row.id}`, createdAt: row.time, payload: JSON.parse(row.data) as object, linkedRequests: linked.slice(0, 50), linksTruncated: linked.length > 50 });
+        const decision = memories.find(item => item.number === Number(row.id))!;
+        const linked = requests.filter(doc => (JSON.parse(doc.request!.input) as {decision_ref?: string}).decision_ref === `m${row.id}`).sort((a,b) => b.request!.createdAt-a.request!.createdAt || b.request!.id.localeCompare(a.request!.id)).slice(0,51).map(doc => ({requestId: doc.request!.requestKey}));
+        items.push({instrument: decision.instrument,summary: decision.summary,producerSubagentId: decision.producer_subagent_id,sourceRunId: decision.source_run_id,ref: `m${row.id}`,createdAt: row.time,payload: JSON.parse(row.data) as object,linkedRequests: linked.slice(0,50),linksTruncated: linked.length > 50});
       }
     }
-    const sync = await tx.all("SELECT stream,cursor,updated_at AS updatedAt,error FROM hv_journal_sync WHERE account=? ORDER BY stream", account);
-    const projection = await tx.get("SELECT revision,projected_revision AS projectedRevision,history_limited AS historyLimited FROM hv_journal_accounts WHERE account=?", account);
-    return { start, end, section, next: rows.length > limit && tail ? { time: tail.time, id: tail.id } : null, coverage, sync, projection: projection ?? null, items };
+    const sync = (await journalSyncs(tx,account)).map(({updated_at,...row}) => ({...row,updatedAt: updated_at}));
+    const state = await journalAccount(tx,account), projection = {revision: state.revision,projectedRevision: state.projected_revision,historyLimited: state.history_limited};
+    return copyDocumentValue({ start, end, section, next: rows.length > limit && tail ? { time: tail.time, id: tail.id } : null, coverage, sync, projection: projection ?? null, items });
   });
 }

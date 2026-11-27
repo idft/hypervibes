@@ -14,7 +14,7 @@ test("compiled documentation reads the packaged user guide", async () => {
   await assert.rejects(documentation.read({ id: "../package.json" }));
 });
 
-test("compiled application loads migrations, bundled indicators, SSR, and static assets without listening", async () => {
+test("compiled application loads documents, bundled indicators, SSR, and static assets without listening", async () => {
   const directory = await mkdtemp(join(tmpdir(), "hypervibes-build-"));
   let app;
   try {

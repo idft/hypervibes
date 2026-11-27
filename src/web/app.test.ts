@@ -251,7 +251,7 @@ describe("embedded HTTP host", () => {
       await app.close();
       expect(drain).toHaveBeenCalledOnce();
       expect(start.close).toHaveBeenCalledOnce();
-      await expect(runtime.database.get("SELECT 1")).rejects.toThrow("closed");
+      await expect(runtime.database.documents(async () => undefined)).rejects.toThrow("closed");
       app = await createApp(config, { loadWeb: async () => start });
       expect((await app.inject("/healthz")).statusCode).toBe(200);
     } finally {
@@ -279,7 +279,7 @@ describe("embedded HTTP host", () => {
       await shuttingDown;
       expect(closeStreams).toHaveBeenCalledTimes(4);
       expect(start.close).toHaveBeenCalledOnce();
-      await expect(runtime.database.get("SELECT 1")).rejects.toThrow("closed");
+      await expect(runtime.database.documents(async () => undefined)).rejects.toThrow("closed");
     } finally {
       finishDrain();
       drain.mockRestore();
@@ -293,7 +293,7 @@ describe("embedded HTTP host", () => {
     start.close = vi.fn(async () => { expect(runtime.status().database).toBe("connected"); });
     await app.close();
     expect(start.close).toHaveBeenCalledOnce();
-    await expect(runtime.database.get("SELECT 1")).rejects.toThrow("closed");
+    await expect(runtime.database.documents(async () => undefined)).rejects.toThrow("closed");
     app = await createApp(config, { loadWeb: async () => ({ ...start, close: async () => {} }) });
     expect((await app.inject("/healthz")).statusCode).toBe(200);
   });

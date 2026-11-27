@@ -1,3 +1,4 @@
+import { seedUsers } from "./document-test-fixtures.js";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
@@ -7,10 +8,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { hvUsers } from "../db/auth-schema.js";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
-import { MainRecoveryDoc } from "./agent-service.js";
 
 let runtime: AppRuntime | undefined;
 let directory: string | undefined;
@@ -20,7 +19,7 @@ afterEach(async () => {
   if (directory) rmSync(directory, { recursive: true, force: true });
 });
 
-it("finishes legacy chat cleanup and permits a fresh response", async () => {
+it("stops the current chat without exchange cancellation and permits a fresh response", async () => {
   directory = mkdtempSync(join(tmpdir(), "hv-parked-chat-"));
   const faux = fauxProvider();
   const models = createModels(); models.setProvider(faux.provider);
@@ -29,7 +28,7 @@ it("finishes legacy chat cleanup and permits a fresh response", async () => {
     models, model: { provider: faux.getModel().provider, modelId: faux.getModel().id },
     accountFeedFactory: () => ({ close: async () => {} }), journalFeedFactory: () => ({ close: async () => {} }), journalHistoryFetcher: async () => [],
   });
-  await runtime.db.insert(hvUsers).values({ id: "owner", name: "Owner", email: "owner@example.test" }).run();
+  await seedUsers(runtime.database, [{ id: "owner", name: "Owner", email: "owner@example.test" }]);
   runtime.start();
   const agent = await runtime.agents.create("owner", "Parked chat", randomUUID(), `0x${"a".repeat(40)}`);
   const harness = await opened.mock.results[0]!.value as Harness;
@@ -45,12 +44,8 @@ it("finishes legacy chat cleanup and permits a fresh response", async () => {
   const generation = Object.values(graph.value.tasks).find((task) => task.kind === "pi.generation");
   await graph.stop();
   expect(generation).toBeDefined();
-  // Simulate a cleanup marker committed by the previous application version.
-  const main = await harness.root(context);
-  await main.commit(async (tx) => { (await tx.doc(MainRecoveryDoc, main.id)).tasks = [generation!.id]; }, context);
-  await runtime.agents.subagents.tick();
+  await runtime.agents.stop("owner", agent.id);
   await vi.waitFor(async () => expect((await runtime!.agents.chat("owner", agent.id)).busy).toBe(false));
-  expect(await main.commit(async (tx) => [...(await tx.doc(MainRecoveryDoc, main.id)).tasks], context)).toEqual([]);
   expect((await harness.getTask(generation!.id, context))!.state.status).toBe("terminal");
   expect(cancelOrders).not.toHaveBeenCalled();
   faux.setResponses([fauxAssistantMessage("Fresh response")]);

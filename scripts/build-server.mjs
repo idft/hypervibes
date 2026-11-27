@@ -16,12 +16,11 @@ if (result.error) throw result.error;
 if (result.status !== 0) {
   process.exitCode = result.status ?? 1;
 } else {
-  for (const directory of ["db/migrations", "indicators/builtins"]) {
+  for (const directory of ["indicators/builtins"]) {
     const destination = new URL(`${directory}/`, output);
     await mkdir(destination, { recursive: true });
     await cp(new URL(`src/${directory}/`, root), destination, {
       recursive: true,
-      filter: (source) => !source.endsWith(".json"), // Migration snapshots are development-only.
     });
   }
 }

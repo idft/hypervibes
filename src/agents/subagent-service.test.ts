@@ -2,21 +2,19 @@ import type { Message } from "@earendil-works/pi-ai";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { Harness, type ConversationId } from "@earendil-works/pi-durable";
-import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
-import { eq, sql } from "drizzle-orm";
+import { Harness, type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { hvUsers } from "../db/auth-schema.js";
-import { hvSubagents, hvSubagentRuns } from "../db/subagent-schema.js";
+import { putAuthRecord } from "../db/auth-schema.js";
+import type { SubagentRow, SubagentRun } from "../db/subagent-schema.js";
+import { putSubagentDefinition, putSubagentRun, readWorkerRequests, SubagentDefinitionDoc, SubagentRunDoc, WorkerRequestDoc } from "./subagent-documents.js";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
 import { nextCandleRun, subagentInput, type SubagentInput } from "./subagent-input.js";
 import { subagentTemplates, templateDraft } from "./subagent-templates.js";
-import { MarketSnapshotUpgradeDoc, ChartToolsUpgradeDoc, DocumentationToolsUpgradeDoc, NotificationToolsUpgradeDoc } from "./subagent-service.js";
 import { configurationToolNames } from "./configuration-contracts.js";
 import { documentationToolNames } from "../documentation/contracts.js";
 import { defaultWorkerTriggers } from "./worker-triggers.js";
@@ -30,6 +28,27 @@ describe("subagent definitions, execution and scheduling", () => {
   const createAgent = () => runtime.agents.create("owner", "Trading desk", randomUUID(), `0x${randomUUID().replaceAll("-", "")}12345678`);
   const createWorker = (agentId: string, patch: Partial<SubagentInput> = {}) => runtime.agents.subagents.create("owner", agentId, settings(patch), randomUUID());
   const detail = (agentId: string, id: string) => runtime.agents.subagents.detail("owner", agentId, id);
+  const patchDefinition = (id: string, patch: Partial<SubagentRow>) => runtime.database.documents(async (tx) => {
+    const row = (await tx.doc(SubagentDefinitionDoc, id, null)).value;
+    if (!row) throw new Error(`Missing worker ${id}`);
+    await putSubagentDefinition(tx, { ...row, ...patch });
+  });
+  const patchRun = (id: string, patch: Partial<SubagentRun>) => runtime.database.documents(async (tx) => {
+    const row = (await tx.doc(SubagentRunDoc, id, null)).value;
+    if (!row) throw new Error(`Missing run ${id}`);
+    await putSubagentRun(tx, { ...row, ...patch });
+  });
+  type RunFixture = Pick<SubagentRun, "id" | "agentId" | "subagentId" | "requestId" | "source" | "task" | "config" | "createdAt"> & Partial<SubagentRun>;
+  const insertRuns = (input: RunFixture | RunFixture[]) => runtime.database.documents(async (tx) => {
+    for (const row of Array.isArray(input) ? input : [input]) {
+      const run: SubagentRun = {
+        parentRunId: null, childLabel: null, instrument: null, startHash: null, status: "queued", phase: "queued", deadlineAt: null, deliveredAt: null, taskId: null, conversationId: null,
+        result: "", finishedAt: null, reportedAt: null, ...row,
+      };
+      await putSubagentRun(tx, run);
+      if (run.status !== "skipped") await runtime.agents.execution.snapshotRunTx(tx, run);
+    }
+  });
   const completed = async (agentId: string, id: string) => {
     await vi.waitFor(async () => expect((await detail(agentId, id)).runs[0]?.status).toBe("completed"));
     return (await detail(agentId, id)).runs[0]!;
@@ -37,10 +56,32 @@ describe("subagent definitions, execution and scheduling", () => {
   beforeEach(async () => {
     directory = mkdtempSync(join(tmpdir(), "hv-subagents-")); faux = fauxProvider(); models = createModels(); models.setProvider(faux.provider);
     runtime = await createRuntime(config(), options());
-    await runtime.db.insert(hvUsers).values([{ id: "owner", name: "Owner", email: "owner@example.test" }, { id: "other", name: "Other", email: "other@example.test" }]).run();
+    await runtime.database.documents(async (tx) => {
+      for (const user of [{ id: "owner", name: "Owner", email: "owner@example.test" }, { id: "other", name: "Other", email: "other@example.test" }]) await putAuthRecord(tx, "hvUsers", user);
+    });
     runtime.start(); await runtime.agents.subagents.tick();
   });
   afterEach(async () => { vi.restoreAllMocks(); await runtime.close(); rmSync(directory, { recursive: true, force: true }); });
+
+  it("does not read historical run or request payloads on an idle scheduler tick", async () => {
+    const agent = await createAgent();
+    const worker = await createWorker(agent.id);
+    await runtime.database.documents(async (tx) => {
+      for (let i = 0; i < 1000; i++) await putSubagentRun(tx, {
+        id: `history-${i}`, agentId: agent.id, subagentId: worker.id, requestId: `history-${i}`, source: "manual", task: "History", config: worker,
+        parentRunId: null, childLabel: null, instrument: null, startHash: null, status: "completed", phase: "settled", deadlineAt: null, deliveredAt: null, taskId: null, conversationId: null,
+        result: "Done", createdAt: i, finishedAt: i, reportedAt: i,
+      });
+    });
+    let payloadReads = 0;
+    const original = runtime.database.documents.bind(runtime.database);
+    const spy = vi.spyOn(runtime.database, "documents").mockImplementation(<T,>(action: (tx: Tx) => T | Promise<T>) => original((tx) => action(new Proxy(tx, { get(target, property) {
+      if (property !== "doc") return Reflect.get(target, property);
+      return (...args: unknown[]) => { if (args[0] === SubagentRunDoc || args[0] === WorkerRequestDoc) payloadReads++; return Reflect.apply(target.doc, target, args); };
+    } }))));
+    try { await runtime.agents.subagents.tick(); expect(payloadReads).toBe(0); }
+    finally { spy.mockRestore(); }
+  });
 
   it("keeps one assignment clock across model requests and refreshes it for the next run", async () => {
     const agent = await createAgent();
@@ -101,35 +142,19 @@ describe("subagent definitions, execution and scheduling", () => {
     expect((await detail(agent.id, worker.id)).runs).toHaveLength(2);
   });
 
-  it("upgrades existing orchestrators once without replacing saved selections or instructions", async () => {
-    const opened = vi.spyOn(Harness, "open");
+  it("creates root tool defaults once and preserves explicit deselections on reopen", async () => {
     const agent = await createAgent();
-    const harness = await opened.mock.results[0]!.value as Harness;
-    const root = await harness.root(context);
     const main = (await runtime.agents.subagents.list("owner", agent.id)).find((row) => row.kind === "orchestrator")!;
-    expect(main.tools).toContain("get_market_snapshot");
-    // Simulate a pre-upgrade root, with customized tools/instructions.
-    await runtime.db.update(hvSubagents).set({ tools: ["list_memories"], instructions: "Preserve my custom instructions." }).where(eq(hvSubagents.id, main.id)).run();
-    await root.commit(async (tx) => {
-      (await tx.doc(MarketSnapshotUpgradeDoc, root.id)).applied = false;
-      (await tx.doc(ChartToolsUpgradeDoc, root.id)).applied = false;
-      (await tx.doc(DocumentationToolsUpgradeDoc, root.id)).applied = false;
-      (await tx.doc(NotificationToolsUpgradeDoc, root.id)).applied = false;
-    }, context);
+    expect(main.tools).toEqual(expect.arrayContaining([...configurationToolNames, ...documentationToolNames, "get_market_snapshot", "get_chart_snapshot", "get_chart_layout", "edit_chart_annotations", "send_notification"]));
+    await runtime.agents.subagents.updateTools("owner", agent.id, main.id, ["list_memories"]);
+    await runtime.agents.subagents.updateSection("owner", agent.id, main.id, "instructions", { instructions: "Preserve my custom instructions." });
     await runtime.close();
     runtime = await createRuntime(config(), options());
-    const upgraded = (await runtime.agents.subagents.list("owner", agent.id)).find((row) => row.id === main.id)!;
-    expect(upgraded.tools).toEqual(["list_memories", ...configurationToolNames, "get_market_snapshot", "get_chart_snapshot", "get_chart_layout", "edit_chart_annotations", ...documentationToolNames, "send_notification"]);
-    expect(upgraded.instructions).toBe("Preserve my custom instructions.");
-    expect(upgraded.modelId).toBe(main.modelId);
-    const restored = await (await opened.mock.results[1]!.value as Harness).root(context);
-    expect((await restored.agent(context)).tools.map((tool) => tool.name)).toEqual(expect.arrayContaining(upgraded.tools));
+    const restored = (await runtime.agents.subagents.list("owner", agent.id)).find((row) => row.id === main.id)!;
+    expect(restored.tools).toEqual(["list_memories", ...configurationToolNames]);
+    expect(restored.instructions).toBe("Preserve my custom instructions.");
+    expect(restored.modelId).toBe(main.modelId);
     expect(faux.state.callCount).toBe(0);
-    // A later deliberate deselection survives, except mandatory management tools.
-    await runtime.db.update(hvSubagents).set({ tools: ["list_memories"] }).where(eq(hvSubagents.id, main.id)).run();
-    await runtime.close();
-    runtime = await createRuntime(config(), options());
-    expect((await runtime.agents.subagents.list("owner", agent.id)).find((row) => row.id === main.id)!.tools).toEqual(["list_memories", ...configurationToolNames]);
   });
 
   it("lists enabled, paused and non-delegatable workers without exposing archived workers or other agents", async () => {
@@ -158,14 +183,14 @@ describe("subagent definitions, execution and scheduling", () => {
     const archived = await createWorker(agent.id, { name: "Archived" });
     // Creation can occur within the same millisecond; set distinct timestamps
     // so this test does not depend on the random ID tie-breaker.
-    await runtime.db.update(hvSubagents).set({ createdAt: 100 }).where(eq(hvSubagents.id, worker.id)).run();
-    await runtime.db.update(hvSubagents).set({ createdAt: 200 }).where(eq(hvSubagents.id, unused.id)).run();
+    await patchDefinition(worker.id, { createdAt: 100 });
+    await patchDefinition(unused.id, { createdAt: 200 });
     await runtime.agents.subagents.archive("owner", agent.id, archived.id);
-    await runtime.db.insert(hvSubagentRuns).values(Array.from({ length: 7 }, (_, index) => ({
+    await insertRuns(Array.from({ length: 7 }, (_, index) => ({
       id: `dashboard-run-${index}`, agentId: agent.id, subagentId: worker.id, requestId: randomUUID(),
       source: "manual" as const, task: "Private task", config: worker, status: "completed" as const,
       result: `${index}${"x".repeat(500)}`, createdAt: index,
-    }))).run();
+    })));
     const summaries = await runtime.agents.subagents.dashboard("owner", agent.id);
     expect(summaries.map((row) => row.id)).toEqual([worker.id, unused.id]);
     expect(summaries[0]?.enabled).toBe(false);
@@ -173,15 +198,15 @@ describe("subagent definitions, execution and scheduling", () => {
     expect(summaries[0]?.runs.every((run) => run.result.length === 240 && !("config" in run) && !("task" in run))).toBe(true);
     expect(summaries[1]?.runs).toEqual([]);
     for (const status of ["queued", "running"] as const) {
-      await runtime.db.insert(hvSubagentRuns).values({
+      await insertRuns({
         id: `dashboard-${status}`, agentId: agent.id, subagentId: worker.id, requestId: randomUUID(),
         source: "manual", task: "New assignment", config: worker, status, result: "", createdAt: status === "queued" ? 7 : 8,
-      }).run();
+      });
       const active = await runtime.agents.subagents.dashboard("owner", agent.id);
-      expect(active[0]?.runs.map((run) => run.id)).toEqual([`dashboard-${status}`, "dashboard-run-6"]);
-      if (status === "queued") await runtime.db.delete(hvSubagentRuns).where(eq(hvSubagentRuns.id, "dashboard-queued")).run();
+      expect(active[0]?.runs.map((run) => run.id)).toEqual([`dashboard-${status}`, status === "queued" ? "dashboard-run-6" : "dashboard-queued"]);
+      if (status === "queued") await patchRun("dashboard-queued", { status: "completed" });
     }
-    await runtime.db.update(hvSubagentRuns).set({ status: "completed", result: "New summary" }).where(eq(hvSubagentRuns.id, "dashboard-running")).run();
+    await patchRun("dashboard-running", { status: "completed", result: "New summary" });
     const completed = await runtime.agents.subagents.dashboard("owner", agent.id);
     expect(completed[0]?.runs.map((run) => [run.id, run.result])).toEqual([["dashboard-running", "New summary"]]);
     await expect(runtime.agents.subagents.dashboard("other", agent.id)).rejects.toMatchObject({ status: 404 });
@@ -192,9 +217,9 @@ describe("subagent definitions, execution and scheduling", () => {
     const workers = await Promise.all([createWorker(agent.id), createWorker(agent.id), createWorker(agent.id)]);
     const byId = [...workers].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     // Put the largest ID first by time; the remaining workers share a timestamp.
-    await runtime.db.update(hvSubagents).set({ createdAt: 100 }).where(eq(hvSubagents.id, byId[2]!.id)).run();
+    await patchDefinition(byId[2]!.id, { createdAt: 100 });
     for (const worker of byId.slice(0, 2)) {
-      await runtime.db.update(hvSubagents).set({ createdAt: 200 }).where(eq(hvSubagents.id, worker.id)).run();
+      await patchDefinition(worker.id, { createdAt: 200 });
     }
     expect((await runtime.agents.subagents.dashboard("owner", agent.id)).map((row) => row.id))
       .toEqual([byId[2]!.id, byId[0]!.id, byId[1]!.id]);
@@ -339,7 +364,7 @@ describe("subagent definitions, execution and scheduling", () => {
   it("saves tools independently while preserving other settings and schedule state", async () => {
     const agent = await createAgent(), worker = await createWorker(agent.id, { schedule: "1d", persistent: true });
     const nextRunAt = Date.now() + 100000000;
-    await runtime.db.update(hvSubagents).set({ nextRunAt }).where(eq(hvSubagents.id, worker.id)).run();
+    await patchDefinition(worker.id, { nextRunAt });
     const updated = await runtime.agents.subagents.updateTools("owner", agent.id, worker.id, ["get_account"]);
     expect(updated).toEqual({ ...worker, tools: ["get_account"], nextRunAt, updatedAt: updated.updatedAt });
     await expect(runtime.agents.subagents.updateTools("other", agent.id, worker.id, [])).rejects.toMatchObject({ status: 404 });
@@ -352,7 +377,7 @@ describe("subagent definitions, execution and scheduling", () => {
   it("saves identity independently without changing tools, context or schedule state", async () => {
     const agent = await createAgent(), worker = await createWorker(agent.id, { schedule: "1d", persistent: true, tools: ["get_account"] });
     const nextRunAt = Date.now() + 100000000;
-    await runtime.db.update(hvSubagents).set({ nextRunAt }).where(eq(hvSubagents.id, worker.id)).run();
+    await patchDefinition(worker.id, { nextRunAt });
     const updated = await runtime.agents.subagents.updateIdentity("owner", agent.id, worker.id, " Updated name ", " Updated description ");
     expect(updated).toEqual({ ...worker, name: "Updated name", description: "Updated description", nextRunAt, updatedAt: updated.updatedAt });
     await expect(runtime.agents.subagents.updateIdentity("other", agent.id, worker.id, "Name", "")).rejects.toMatchObject({ status: 404 });
@@ -367,7 +392,7 @@ describe("subagent definitions, execution and scheduling", () => {
   it("updates assignment settings independently and maintains scheduling and context boundaries", async () => {
     const agent = await createAgent(), worker = await createWorker(agent.id, { schedule: "1d", persistent: true, tools: ["get_account"] });
     const nextRunAt = Date.now() + 100000000;
-    await runtime.db.update(hvSubagents).set({ nextRunAt, conversationId: 12345 }).where(eq(hvSubagents.id, worker.id)).run();
+    await patchDefinition(worker.id, { nextRunAt, conversationId: 12345 });
     const settings = { delegatable: false, persistent: true, timeoutSeconds: 600 };
     const updated = await runtime.agents.subagents.updateAssignments("owner", agent.id, worker.id, { ...settings, name: "Do not change", tools: [] });
     expect(updated).toEqual({ ...worker, ...settings, nextRunAt, conversationId: 12345, updatedAt: updated.updatedAt });
@@ -390,7 +415,7 @@ describe("subagent definitions, execution and scheduling", () => {
   it("toggles enabled status independently, preserving context and recalculating scheduled runs", async () => {
     const agent = await createAgent(), worker = await createWorker(agent.id, { schedule: "1d", persistent: true, tools: ["get_account"] });
     const nextRunAt = Date.now() + 100000000;
-    await runtime.db.update(hvSubagents).set({ nextRunAt, conversationId: 12345 }).where(eq(hvSubagents.id, worker.id)).run();
+    await patchDefinition(worker.id, { nextRunAt, conversationId: 12345 });
     const unchanged = await runtime.agents.subagents.updateSection("owner", agent.id, worker.id, "enabled", { enabled: true });
     expect(unchanged.nextRunAt).toBe(nextRunAt);
     const paused = await runtime.agents.subagents.updateSection("owner", agent.id, worker.id, "enabled", { enabled: false, instructions: "Ignored", persistent: false });
@@ -414,7 +439,7 @@ describe("subagent definitions, execution and scheduling", () => {
   it("saves instructions, model and schedule sections without overwriting other settings", async () => {
     const agent = await createAgent(), worker = await createWorker(agent.id, { schedule: "1d", persistent: true, tools: ["get_account"] });
     const nextRunAt = Date.now() + 100000000;
-    await runtime.db.update(hvSubagents).set({ nextRunAt, conversationId: 12345 }).where(eq(hvSubagents.id, worker.id)).run();
+    await patchDefinition(worker.id, { nextRunAt, conversationId: 12345 });
     const instructions = await runtime.agents.subagents.updateSection("owner", agent.id, worker.id, "instructions", { instructions: " New instructions ", name: "Ignored", tools: [] });
     expect(instructions).toEqual({ ...worker, instructions: "New instructions", nextRunAt, conversationId: 12345, updatedAt: instructions.updatedAt });
     const model = await runtime.agents.subagents.updateSection("owner", agent.id, worker.id, "model", { provider: worker.provider, modelId: worker.modelId, thinkingLevel: "" });
@@ -447,7 +472,7 @@ describe("subagent definitions, execution and scheduling", () => {
       runtime.agents.subagents.schedulerError = "Scheduler unavailable";
       await vi.waitFor(() => expect(publish.mock.lastCall?.[0].schedulerError).toBe("Scheduler unavailable"));
       const now = Date.now();
-      await runtime.db.update(hvSubagents).set({ nextRunAt: now - 120000 }).where(eq(hvSubagents.id, worker.id)).run();
+      await patchDefinition(worker.id, { nextRunAt: now - 120000 });
       await runtime.agents.subagents.tick(now);
       await vi.waitFor(() => {
         expect(publish.mock.lastCall?.[0].runs[0]).toMatchObject({ source: "schedule", status: "skipped" });
@@ -487,7 +512,7 @@ describe("subagent definitions, execution and scheduling", () => {
   it("paginates history in stable newest-first pages without large result payloads", async () => {
     const agent = await createAgent(), worker = await createWorker(agent.id);
     expect((await runtime.agents.subagents.history("owner", agent.id, worker.id)).pagination).toEqual({ page: 1, pages: 1, pageSize: 50, total: 0 });
-    await runtime.db.insert(hvSubagentRuns).values(Array.from({ length: 105 }, (_, index) => ({ id: `history-${String(index).padStart(3, "0")}`, agentId: agent.id, subagentId: worker.id, requestId: `history:${index}`, source: "schedule" as const, task: "x".repeat(16000), config: worker, status: "skipped" as const, result: "Large result must not be included", createdAt: 1, reportedAt: 1 }))).run();
+    await insertRuns(Array.from({ length: 105 }, (_, index) => ({ id: `history-${String(index).padStart(3, "0")}`, agentId: agent.id, subagentId: worker.id, requestId: `history:${index}`, source: "schedule" as const, task: "x".repeat(16000), config: worker, status: "skipped" as const, result: "Large result must not be included", createdAt: 1, reportedAt: 1 })));
     const pages = await Promise.all([1, 2, 3].map((page) => runtime.agents.subagents.history("owner", agent.id, worker.id, page)));
     expect(pages.map((page) => page.runs.length)).toEqual([50, 50, 5]);
     expect(pages.map((page) => page.pagination.page)).toEqual([1, 2, 3]);
@@ -706,7 +731,7 @@ describe("subagent definitions, execution and scheduling", () => {
     expect(nextCandleRun(at, "1d", 0)).toBe(Date.parse("2026-10-17T00:00:00Z"));
     expect(nextCandleRun(Date.parse("2026-10-16T11:00:30Z"), "1h", 30)).toBe(Date.parse("2026-10-16T12:00:30Z"));
     const agent = await createAgent(), worker = await createWorker(agent.id, { schedule: "1h" });
-    const due = Date.now(); await runtime.db.update(hvSubagents).set({ nextRunAt: due }).where(eq(hvSubagents.id, worker.id)).run();
+    const due = Date.now(); await patchDefinition(worker.id, { nextRunAt: due });
     faux.setResponses([fauxAssistantMessage("Hourly result")]);
     await Promise.all([runtime.agents.subagents.tick(due), runtime.agents.subagents.tick(due)]);
     const scheduled = await completed(agent.id, worker.id);
@@ -718,7 +743,7 @@ describe("subagent definitions, execution and scheduling", () => {
     const nextRunAt = (await detail(agent.id, worker.id)).definition.nextRunAt;
     expect(nextRunAt).toBeGreaterThan(due);
     expect((await runtime.agents.subagents.history("owner", agent.id, worker.id)).schedule).toEqual({ nextRunAt, updatedAt: worker.updatedAt });
-    await runtime.db.update(hvSubagents).set({ nextRunAt: due - 3 * 3600000 }).where(eq(hvSubagents.id, worker.id)).run();
+    await patchDefinition(worker.id, { nextRunAt: due - 3 * 3600000 });
     await runtime.close(); runtime = await createRuntime(config(), options()); runtime.start(); await runtime.agents.subagents.tick();
     expect((await detail(agent.id, worker.id)).definition.nextRunAt).toBeGreaterThan(due);
     expect((await detail(agent.id, worker.id)).runs).toHaveLength(1);
@@ -729,11 +754,11 @@ describe("subagent definitions, execution and scheduling", () => {
     const broken = await createWorker(agent.id), healthy = await createWorker(agent.id);
     const due = await createWorker(agent.id, { schedule: "1h" });
     const now = Date.now();
-    await runtime.db.update(hvSubagents).set({ nextRunAt: now - 120000 }).where(eq(hvSubagents.id, due.id)).run();
-    await runtime.db.insert(hvSubagentRuns).values([broken, healthy].map((worker, index) => ({
+    await patchDefinition(due.id, { nextRunAt: now - 120000 });
+    await insertRuns([broken, healthy].map((worker, index) => ({
       id: `recovery-${index}`, agentId: agent.id, subagentId: worker.id, requestId: `recovery-${index}`,
       source: "manual" as const, task: "Recover", config: worker, createdAt: now,
-    }))).run();
+    })));
     const service = runtime.agents.subagents;
     const internalRun = service.internalRun.bind(service);
     const read = vi.spyOn(service, "internalRun").mockImplementation((agentId, id) => {
@@ -761,7 +786,7 @@ describe("subagent definitions, execution and scheduling", () => {
       await runtime.agents.subagents.delegate(agent.id, broken.id, "Broken inbox", randomUUID());
       await runtime.agents.subagents.delegate(agent.id, healthy.id, "Healthy inbox", randomUUID());
     } else {
-      for (const worker of [broken, healthy]) await runtime.db.update(hvSubagents).set({ nextRunAt: now }).where(eq(hvSubagents.id, worker.id)).run();
+      for (const worker of [broken, healthy]) await patchDefinition(worker.id, { nextRunAt: now });
     }
     const snapshot = runtime.agents.execution.snapshotRunTx.bind(runtime.agents.execution);
     vi.spyOn(runtime.agents.execution, "snapshotRunTx").mockImplementation((tx, run) => {
@@ -773,29 +798,33 @@ describe("subagent definitions, execution and scheduling", () => {
     expect((await completed(agent.id, healthy.id)).result).toBe("Healthy worker");
     expect((await detail(agent.id, broken.id)).runs).toEqual([]);
     if (source === "schedule") expect((await detail(agent.id, broken.id)).definition.nextRunAt).toBe(now);
-    else expect(await runtime.database.all("SELECT id FROM hv_worker_requests WHERE agent_id=? AND subagent_id=? AND run_id IS NULL AND discarded_reason IS NULL", agent.id, broken.id)).toHaveLength(1);
+    else expect(await runtime.database.documents(async (tx) => (await readWorkerRequests(tx, agent.id)).filter((request) => request.subagentId === broken.id && request.runId === null && request.discardedReason === null))).toHaveLength(1);
     expect(runtime.agents.subagents.schedulerError).toBeNull();
   });
 
-  it("fails the pass for a wrapped SQLite error instead of treating it as an item failure", async () => {
+  it("fails the pass when document storage becomes unavailable instead of treating it as an item failure", async () => {
     const agent = await createAgent(), worker = await createWorker(agent.id);
-    await runtime.db.insert(hvSubagentRuns).values({ id: "sql-failure", agentId: agent.id, subagentId: worker.id, requestId: "sql-failure", source: "manual", task: "Recover", config: worker, createdAt: Date.now() }).run();
-    const failure: unknown = await runtime.db.run(sql`SELECT * FROM missing_scheduler_test_table`).catch((error: unknown) => error);
-    vi.spyOn(runtime.agents.subagents, "internalRun").mockRejectedValue(new Error("Wrapped storage error", { cause: failure }));
+    await insertRuns({ id: "document-failure", agentId: agent.id, subagentId: worker.id, requestId: "document-failure", source: "manual", task: "Recover", config: worker, createdAt: Date.now() });
+    const available = vi.spyOn(runtime.database, "available", "get");
+    vi.spyOn(runtime.agents.subagents, "internalRun").mockImplementation(async () => {
+      available.mockReturnValue(false);
+      throw new Error("Document storage unavailable");
+    });
     const healthy = await createWorker(agent.id, { schedule: "1h" });
     const now = Date.now();
-    await runtime.db.update(hvSubagents).set({ nextRunAt: now - 120000 }).where(eq(hvSubagents.id, healthy.id)).run();
+    await patchDefinition(healthy.id, { nextRunAt: now - 120000 });
     await runtime.agents.subagents.tick(now);
     expect(runtime.agents.subagents.schedulerError).not.toBeNull();
+    available.mockRestore();
     expect((await detail(agent.id, healthy.id)).runs).toEqual([]);
   });
 
   it.each(["shutdown", "deletion", "abort"] as const)("does not isolate %s as a recoverable item failure", async (lifecycle) => {
     const agent = await createAgent(), worker = await createWorker(agent.id);
-    await runtime.db.insert(hvSubagentRuns).values({ id: "lifecycle-failure", agentId: agent.id, subagentId: worker.id, requestId: "lifecycle-failure", source: "manual", task: "Recover", config: worker, createdAt: Date.now() }).run();
+    await insertRuns({ id: "lifecycle-failure", agentId: agent.id, subagentId: worker.id, requestId: "lifecycle-failure", source: "manual", task: "Recover", config: worker, createdAt: Date.now() });
     const healthy = await createWorker(agent.id, { schedule: "1h" });
     const now = Date.now();
-    await runtime.db.update(hvSubagents).set({ nextRunAt: now - 120000 }).where(eq(hvSubagents.id, healthy.id)).run();
+    await patchDefinition(healthy.id, { nextRunAt: now - 120000 });
     vi.spyOn(runtime.agents.subagents, "internalRun").mockImplementation(async () => {
       if (lifecycle === "shutdown") void runtime.agents.subagents.drain();
       if (lifecycle === "deletion") vi.spyOn(runtime.agents, "signal").mockReturnValue(AbortSignal.abort());
@@ -816,7 +845,7 @@ describe("subagent definitions, execution and scheduling", () => {
     const runs = [];
     for (const worker of workers.slice(0, 4)) runs.push(await runtime.agents.subagents.run("owner", agent.id, worker.id, "Work", randomUUID()));
     await expect(runtime.agents.subagents.run("owner", agent.id, workers[4]!.id, "Work", randomUUID())).rejects.toMatchObject({ status: 429 });
-    const now = Date.now(); await runtime.db.update(hvSubagents).set({ nextRunAt: now }).where(eq(hvSubagents.id, workers[0]!.id)).run();
+    const now = Date.now(); await patchDefinition(workers[0]!.id, { nextRunAt: now });
     await runtime.agents.subagents.tick(now);
     expect((await detail(agent.id, workers[0]!.id)).runs.some((run) => run.source === "schedule" && run.status === "skipped" && run.result.includes("active assignment"))).toBe(true);
     for (const run of runs) await runtime.agents.subagents.stop("owner", agent.id, run.id);
@@ -824,7 +853,8 @@ describe("subagent definitions, execution and scheduling", () => {
 
   it("retains an undispatched intent after a storage failure and retries it once", async () => {
     const agent = await createAgent(), worker = await createWorker(agent.id);
-    const fail = vi.spyOn(SqliteStorage.prototype, "commit").mockRejectedValueOnce(new Error("Dispatch storage failure"));
+    const storage = await runtime.database.agentStorage(agent.id);
+    const fail = vi.spyOn(storage, "commit").mockRejectedValueOnce(new Error("Dispatch storage failure"));
     const id = randomUUID();
     await expect(runtime.agents.subagents.run("owner", agent.id, worker.id, "Recover intent", id)).rejects.toThrow();
     fail.mockRestore();
@@ -858,7 +888,7 @@ describe("subagent definitions, execution and scheduling", () => {
     faux.setResponses([fauxAssistantMessage("Work interrupted before its deadline."), fauxAssistantMessage("Must not resume stale work")]);
     const run = await runtime.agents.subagents.run("owner", agent.id, worker.id, "Expire during downtime", randomUUID());
     await vi.waitFor(() => expect(faux.state.callCount).toBe(1));
-    await runtime.db.update(hvSubagentRuns).set({ createdAt: Date.now() - 31000, deadlineAt: Date.now() - 1000 }).where(eq(hvSubagentRuns.id, run.id)).run();
+    await patchRun(run.id, { createdAt: Date.now() - 31000, deadlineAt: Date.now() - 1000 });
     await runtime.close(AbortSignal.abort()); runtime = await createRuntime(config(), options());
     expect(faux.state.callCount).toBe(1); runtime.start();
     await vi.waitFor(async () => expect((await detail(agent.id, worker.id)).runs[0]?.status).toBe("failed"));

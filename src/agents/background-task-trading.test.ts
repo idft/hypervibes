@@ -8,6 +8,11 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
+import { seedUsers } from "./document-test-fixtures.js";
+import { orderDocuments } from "../hyperliquid/orders/order-store.js";
+import { readSubagentDefinitions, readSubagentRuns, readWorkerRequests } from "./subagent-documents.js";
+import { memoryDocuments } from "../memory/documents.js";
+import { runContextDocuments, runContextKey } from "../db/execution-schema.js";
 import type { MemoryActor } from "../memory/operations.js";
 import type { OrderInput } from "../hyperliquid/orders/order-contracts.js";
 import type { SubagentInput } from "./subagent-input.js";
@@ -49,7 +54,7 @@ describe("background child orders use shared live admission", () => {
     // order tools, persistence and shared mutation serialization remain real.
     vi.spyOn(runtime.hyperliquid, "agentTradingAccount").mockResolvedValue(address);
     vi.spyOn(runtime.hyperliquid, "orderAuthority").mockResolvedValue({ account: address, privateKey: `0x${"12".repeat(32)}`, builder: { b: `0x${"ef".repeat(20)}`, f: 10 } });
-    await runtime.database.run("INSERT INTO hv_users(id,name,email) VALUES ('owner','Owner','owner@example.test')");
+    await seedUsers(runtime.database);
     agentId = (await runtime.agents.create("owner", "Desk", randomUUID(), address)).id;
     await runtime.agents.risk.save(agentId, { tradingEnabled: true, allowedInstruments: ["BTC", "ETH"], maxOrderNotional: "100", maxTotalNotional: "150" });
     runtime.start(); await runtime.agents.subagents.tick();
@@ -107,7 +112,7 @@ describe("background child orders use shared live admission", () => {
       const child = children.find((child) => child.id === memory.sourceRunId)!;
       expect(await runtime.agents.execution.memories.get(agentId, memory.ref)).toMatchObject({ producerSubagentId: worker.id, sourceRunId: child.id, conversationId: child.conversationId });
     }
-    const origins = await runtime.database.all<{ source_run_id: string; conversation_id: number; producer_subagent_id: string; request_key: string; decision_ref: string }>("SELECT p.source_run_id,p.conversation_id,p.producer_subagent_id,r.request_key,json_extract(r.input,'$.decision_ref') AS decision_ref FROM hv_order_request_provenance p JOIN hv_order_requests r ON r.id=p.request_id WHERE p.agent_id=?", agentId);
+    const origins = await runtime.database.documents(async (tx) => (await orderDocuments(tx)).filter((doc) => doc.provenance?.agentId === agentId && doc.request).map((doc) => ({ source_run_id: doc.provenance!.sourceRunId, conversation_id: doc.provenance!.conversationId, producer_subagent_id: doc.provenance!.producerSubagentId, request_key: doc.request!.requestKey, decision_ref: (JSON.parse(doc.request!.input) as { decision_ref: string }).decision_ref })));
     expect(origins).toHaveLength(1);
     const origin = origins[0]!, submittedChild = children.find((child) => child.id === origin.source_run_id)!;
     expect(origin).toMatchObject({ source_run_id: submittedChild.id, producer_subagent_id: worker.id, conversation_id: submittedChild.conversationId, request_key: `${submittedChild.id}-entry` });
@@ -121,5 +126,14 @@ describe("background child orders use shared live admission", () => {
     const childActor = resolved.find(({ actor }) => actor.runId === children[0]!.id)!.actor;
     await expect(runtime.agents.subagents.delegate(agentId, worker.id, "Attempt onward delegation", "child-bypass", undefined, "evaluation", childActor)).rejects.toThrow("cannot delegate onward");
     await expect(runtime.agents.subagents.delegate(agentId, worker.id, "Manufactured operator request", "child-operator-bypass", undefined, "operator_trade", childActor)).rejects.toThrow("Only the orchestrator");
+    await runtime.agents.delete("owner", agentId);
+    await runtime.database.documents(async (tx) => {
+      expect(await readSubagentDefinitions(tx, agentId)).toEqual([]);
+      expect(await readSubagentRuns(tx, agentId)).toEqual([]);
+      expect(await readWorkerRequests(tx, agentId)).toEqual([]);
+      expect((await tx.doc(memoryDocuments, agentId, null)).publications).toEqual([]);
+      expect((await orderDocuments(tx)).filter((doc) => doc.provenance?.agentId === agentId)).toEqual([]);
+      for (const run of [parent, ...children]) expect((await tx.doc(runContextDocuments, runContextKey(agentId, run.id), null)).context).toBeNull();
+    });
   }, 30000);
 });

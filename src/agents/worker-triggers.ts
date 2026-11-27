@@ -1,12 +1,12 @@
 import { AgentError } from "./agent-input.js";
 
-export interface WorkerTriggers {
+export type WorkerTriggers = {
   inboxEnabled: boolean;
   workerDelegates: string[];
   researchSources: string[];
   fills: boolean;
   orderChanges: boolean;
-}
+};
 export const defaultWorkerTriggers: WorkerTriggers = { inboxEnabled: false, workerDelegates: [], researchSources: [], fills: false, orderChanges: false };
 export function workerTriggers(value: unknown): WorkerTriggers {
   if (value === undefined) return { ...defaultWorkerTriggers, workerDelegates: [], researchSources: [] };
@@ -25,11 +25,11 @@ export function workerTriggers(value: unknown): WorkerTriggers {
 }
 
 export type WorkerIntent = "operator_trade" | "evaluation" | "account_event";
-export interface WorkerRequestPayload {
+export type WorkerRequestPayload = {
   intent: WorkerIntent;
   reason: "delegation" | "research" | "fill" | "order_status";
   task: string;
   callerSubagentId: string | null;
   callerRunId: string | null;
   researchRefs: string[];
-}
+};

@@ -1,24 +1,21 @@
+import { patchDefinition, patchRun } from "./document-test-fixtures.js";
+import { seedUsers, seedRun } from "./document-test-fixtures.js";
 import type { Message } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { defineTool, Harness, type Conversation } from "@earendil-works/pi-durable";
-import { eq } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { hvUsers } from "../db/auth-schema.js";
-import { documentationToolNames } from "../documentation/contracts.js";
-import { hvSubagents, hvSubagentRuns } from "../db/subagent-schema.js";
 import type { MemoryActor } from "../memory/operations.js";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
 import { configurationToolNames } from "./configuration-contracts.js";
 import type { SubagentInput } from "./subagent-input.js";
-import { DocumentationToolsUpgradeDoc, NotificationToolsUpgradeDoc } from "./subagent-service.js";
 import { defaultWorkerTriggers } from "./worker-triggers.js";
 
 const settings = (patch: Partial<SubagentInput> = {}): SubagentInput => ({ name: "Worker", description: "Evidence", instructions: "Keep original instructions.", provider: "faux", modelId: "faux-1", thinkingLevel: "", tools: ["list_memories"], enabled: false, delegatable: true, persistent: false, schedule: "", delaySeconds: 30, completion: "save", timeoutSeconds: 900, ...patch });
@@ -45,7 +42,7 @@ describe("orchestrator configuration service", () => {
     models = createModels(); models.setProvider(faux.provider);
     opened = spyHarness();
     runtime = await createRuntime(config(), options());
-    await runtime.db.insert(hvUsers).values({ id: "owner", name: "Owner", email: "owner@example.test" }).run();
+    await seedUsers(runtime.database, [{ id: "owner", name: "Owner", email: "owner@example.test" }]);
     // A real Durable tool round calls only the service under test. This keeps
     // these tests independent of the configuration extension's input/output API.
     const extension = runtime.agents.subagents.extension.bind(runtime.agents.subagents);
@@ -103,9 +100,9 @@ describe("orchestrator configuration service", () => {
     const agent = await createAgent(), worker = await createWorker(agent.id), caller = await actor(agent.id);
     const update = (value: MemoryActor) => runtime.agents.subagents.updateIdentity("owner", agent.id, worker.id, "Changed", "Description", value);
     for (const invalid of [{ ...caller, agentId: "another-agent" }, { ...caller, subagentId: worker.id, runId: "worker-run" }, { ...caller, subagentId: null }, { ...caller, conversationId: 99999 }, { ...caller, toolTaskId: null }, { ...caller, userId: "another-user" }]) await expect(update(invalid)).rejects.toMatchObject({ status: expect.any(Number) });
-    await runtime.db.update(hvSubagents).set({ tools: [] }).where(eq(hvSubagents.id, `main:${agent.id}`)).run();
+    await patchDefinition(runtime.database, `main:${agent.id}`, { tools: [] });
     await expect(update(caller)).rejects.toMatchObject({ status: 403 });
-    await runtime.db.update(hvSubagents).set({ tools: [...configurationToolNames] }).where(eq(hvSubagents.id, `main:${agent.id}`)).run();
+    await patchDefinition(runtime.database, `main:${agent.id}`, { tools: [...configurationToolNames] });
     await runtime.agents.setEnabled("owner", agent.id, false);
     await expect(update(caller)).rejects.toMatchObject({ status: 409 });
     expect((await definition(agent.id, worker.id)).name).toBe("Worker");
@@ -125,14 +122,14 @@ describe("orchestrator configuration service", () => {
 
   it("authorizes create and archive separately and never starts newly created workers", async () => {
     const agent = await createAgent(), caller = await actor(agent.id), mainId = `main:${agent.id}`;
-    await runtime.db.update(hvSubagents).set({ tools: ["update_agent_configuration"] }).where(eq(hvSubagents.id, mainId)).run();
+    await patchDefinition(runtime.database, mainId, { tools: ["update_agent_configuration"] });
     await expect(runtime.agents.subagents.create("owner", agent.id, settings(), randomUUID(), "", caller)).rejects.toMatchObject({ status: 403 });
-    await runtime.db.update(hvSubagents).set({ tools: ["create_worker"] }).where(eq(hvSubagents.id, mainId)).run();
+    await patchDefinition(runtime.database, mainId, { tools: ["create_worker"] });
     const worker = await runtime.agents.subagents.create("owner", agent.id, settings(), randomUUID(), "", caller);
     expect(worker.enabled).toBe(false);
     expect((await runtime.agents.subagents.detail("owner", agent.id, worker.id)).runs).toEqual([]);
     await expect(runtime.agents.subagents.archive("owner", agent.id, worker.id, caller, worker.updatedAt)).rejects.toMatchObject({ status: 403 });
-    await runtime.db.update(hvSubagents).set({ tools: ["archive_worker"] }).where(eq(hvSubagents.id, mainId)).run();
+    await patchDefinition(runtime.database, mainId, { tools: ["archive_worker"] });
     await runtime.agents.subagents.archive("owner", agent.id, worker.id, caller, worker.updatedAt);
     expect((await definition(agent.id, worker.id)).archived).toBe(true);
     expect(faux.state.callCount).toBe(0);
@@ -160,7 +157,7 @@ describe("orchestrator configuration service", () => {
     await runtime.agents.subagents.drain();
     // Use a fresh runtime scheduler only after all fixture writes are complete.
     await runtime.close(); runtime = await createRuntime(config(), options());
-    await runtime.db.insert(hvSubagentRuns).values({ id: runId, agentId: agent.id, subagentId: worker.id, requestId: randomUUID(), source: "manual", task: "Original", config: worker, status: "running", createdAt: Date.now() }).run();
+    await seedRun(runtime.database, { id: runId, agentId: agent.id, subagentId: worker.id, requestId: randomUUID(), source: "manual", task: "Original", config: worker, status: "running", createdAt: Date.now() });
     await expect(runtime.agents.subagents.updateTools("owner", agent.id, worker.id, [])).rejects.toMatchObject({ status: 409 });
     await runtime.agents.subagents.updateTools("owner", agent.id, worker.id, ["get_account"], caller);
     await runtime.agents.subagents.updateSection("owner", agent.id, worker.id, "model", { provider: "faux", modelId: "faux-2", thinkingLevel: "" }, caller);
@@ -172,7 +169,7 @@ describe("orchestrator configuration service", () => {
     expect((await runtime.agents.subagents.internalRun(agent.id, runId)).config).toEqual(worker);
     const saved = await definition(agent.id, worker.id);
     expect(saved).toMatchObject({ tools: ["get_account"], modelId: "faux-2", schedule: "1h", persistent: true, timeoutSeconds: 300, triggers: { inboxEnabled: true, fills: true } });
-    await runtime.db.update(hvSubagentRuns).set({ status: "cancelled", reportedAt: Date.now() }).where(eq(hvSubagentRuns.id, runId)).run();
+    await patchRun(runtime.database, runId, { status: "cancelled", reportedAt: Date.now() });
   });
 
   it("uses frozen source delegation permission and current recipient approval", async () => {
@@ -216,20 +213,19 @@ describe("orchestrator configuration service", () => {
     expect((await definition(agent.id)).modelId).toBe("faux-1");
   });
 
-  it("upgrades notifications once only for existing roots and basic-review workers", async () => {
-    const agent = await createAgent(), main = await root();
-    const review = await createWorker(agent.id), ordinary = await createWorker(agent.id);
-    await runtime.db.update(hvSubagents).set({ tools: ["list_memories"] }).where(eq(hvSubagents.id, `main:${agent.id}`)).run();
-    await runtime.db.update(hvSubagents).set({ templateOrigin: { id: "basic-review", version: 1, hash: "original" } }).where(eq(hvSubagents.id, review.id)).run();
-    await main.commit(async (tx) => { (await tx.doc(NotificationToolsUpgradeDoc, main.id)).applied = false; (await tx.doc(DocumentationToolsUpgradeDoc, main.id)).applied = false; }, context);
-    await runtime.close(); runtime = await createRuntime(config(), options());
-    expect((await definition(agent.id)).tools).toEqual(["list_memories", ...configurationToolNames, ...documentationToolNames, "send_notification"]);
-    expect((await definition(agent.id, review.id)).tools).toEqual(["list_memories", "send_notification"]);
-    expect((await definition(agent.id, ordinary.id)).tools).toEqual(["list_memories"]);
+  it("creates notification defaults for roots and review templates without restoring deselected tools", async () => {
+    const agent = await createAgent();
+    const workers = await runtime.agents.subagents.importDefaults("owner", agent.id, randomUUID());
+    const review = workers.find((worker) => worker.templateOrigin?.id === "basic-review")!;
+    const ordinary = await createWorker(agent.id);
+    expect((await definition(agent.id)).tools).toContain("send_notification");
+    expect(review.tools).toContain("send_notification");
+    expect(ordinary.tools).not.toContain("send_notification");
     await runtime.agents.subagents.updateTools("owner", agent.id, `main:${agent.id}`, ["list_memories"]);
     await runtime.agents.subagents.updateTools("owner", agent.id, review.id, ["list_memories"]);
     await runtime.close(); runtime = await createRuntime(config(), options());
     expect((await definition(agent.id)).tools).toEqual(["list_memories", ...configurationToolNames]);
     expect((await definition(agent.id, review.id)).tools).toEqual(["list_memories"]);
+    expect((await definition(agent.id, ordinary.id)).tools).toEqual(["list_memories"]);
   });
 });

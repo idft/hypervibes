@@ -246,7 +246,6 @@ describe("subagent pages", () => {
     { tools: [], warns: true },
     { tools: ["list_subagents"], warns: true },
     { tools: ["delegate_subagent"], warns: false },
-    { tools: ["request_trader_evaluation"], warns: false },
   ])("warns only for approved callers missing delegation tools: $tools", async ({ tools, warns }) => {
     const triggers = { ...definition.triggers, inboxEnabled: true, researchSources: ["worker:analyst"] };
     await act(async () => root.render(detailPage({ agentId: definition.agentId, initial: { ...initial(), definition: { ...definition, triggers }, workers: [{ id: "worker:analyst", name: "Analyst", tools }] }, choices })));

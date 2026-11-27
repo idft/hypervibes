@@ -4,10 +4,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { randomUUID } from "node:crypto";import { hvUsers } from "../db/auth-schema.js";
+import { randomUUID } from "node:crypto";
+import { putAuthRecord } from "../db/auth-schema.js";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
-import { hvSubagentRuns } from "../db/subagent-schema.js";
+import { putSubagentRun } from "../agents/subagent-documents.js";
 import type { DashboardSubagent } from "../agents/subagent-dashboard.js";
 import type { RunHistory } from "../agents/subagent-history.js";
 import type { RunDetail } from "../agents/subagent-service.js";
@@ -70,10 +71,11 @@ describe("Agent multiplexed event stream", () => {
     closeFeed.mockClear();
     directory = mkdtempSync(join(tmpdir(), "hv-agent-events-"));
     runtime = await createRuntime(config(), options());
-    await runtime.db.insert(hvUsers).values([
-      { id: "owner", name: "Owner", email: "owner@example.test" },
-      { id: "other", name: "Other", email: "other@example.test" },
-    ]).run();
+    await runtime.database.documents(async (tx) => {
+      for (const [id, name] of [["owner", "Owner"], ["other", "Other"]]) {
+        await putAuthRecord(tx, "hvUsers", { id: id!, name: name!, email: `${id}@example.test`, emailVerified: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+      }
+    });
     streams = new AgentEventStreams(runtime, "agent");
     mocks.session.mockResolvedValue({ user: { id: "owner", walletAddress: "0xfixture" }, expiresAt: expiry() });
     runtime.start();
@@ -468,7 +470,14 @@ describe("Agent multiplexed event stream", () => {
     mocks.session.mockResolvedValue({ user: { id: "other" }, expiresAt: expiry() });
     expect((await streams.open(runRequest(), agent.id, worker.id)).status).toBe(404);
     mocks.session.mockResolvedValue({ user: { id: "owner" }, expiresAt: expiry() });
-    await runtime.db.insert(hvSubagentRuns).values(Array.from({ length: 51 }, (_, index) => ({ id: `old-${index}`, agentId: agent.id, subagentId: worker.id, requestId: `old:${index}`, source: "schedule" as const, task: "Old task", config: worker, status: "skipped" as const, createdAt: index, reportedAt: 1 }))).run();
+    await runtime.database.documents(async (tx) => {
+      for (let index = 0; index < 51; index++) await putSubagentRun(tx, {
+        id: `old-${index}`, agentId: agent.id, subagentId: worker.id, requestId: `old:${index}`,
+        source: "schedule", task: "Old task", config: worker, status: "skipped", phase: "settled",
+        parentRunId: null, childLabel: null, instrument: null, startHash: null, deadlineAt: null,
+        deliveredAt: null, taskId: null, conversationId: null, result: "", finishedAt: null, createdAt: index, reportedAt: 1,
+      });
+    });
     const source = new AbortController();
     const response = await streams.open(runRequest("2", source.signal), agent.id, worker.id);
     const reader = response.body!.getReader(), buffer = { text: "" };

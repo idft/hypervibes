@@ -1,8 +1,10 @@
+import { updateAgent } from "../../db/agent-schema.js";
+import { RiskSettingsDocument } from "../../db/risk-schema.js";
 import { createHash } from "node:crypto";
 import { Check } from "typebox/value";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { memoryFixture } from "../../memory/test-fixture.js";
-import { HostRiskSchema, RiskSettingsService, riskSettingsInput } from "./risk-settings.js";
+import { HostRiskSchema, RiskSettingsService, riskSettingsInput, observeHostRisk } from "./risk-settings.js";
 
 const defaults = { tradingEnabled: false, allowedInstruments: null, maxOrderNotional: null, maxTotalNotional: null };
 describe("per-Agent risk settings", () => {
@@ -33,7 +35,7 @@ describe("per-Agent risk settings", () => {
     expect(result.observedAt).toBeGreaterThanOrEqual(before);
     expect(result.observedAt).toBeLessThanOrEqual(Date.now());
     expect(await service.get("agent")).toEqual(defaults);
-    expect(await f.db.get("SELECT * FROM hv_risk_settings WHERE agent_id='agent'")).toBeUndefined();
+    expect(await f.db.documents(async (tx) => (await tx.doc(RiskSettingsDocument, "agent", null)).value ?? undefined)).toBeUndefined();
   });
   it("preserves exact authoritative decimals, timestamps and content revisions across saves and reopen", async () => {
     let service = new RiskSettingsService(f.db);
@@ -58,7 +60,7 @@ describe("per-Agent risk settings", () => {
     expect((await service.observe("agent")).policyRevision).toBe(first.policyRevision);
     expect((await service.observe("other")).status).toBe("missing");
   });
-  it("uses unlimited only for validated stored SQL NULL and preserves explicit disabled settings", async () => {
+  it("uses unlimited only for validated stored null and preserves explicit disabled settings", async () => {
     const service = new RiskSettingsService(f.db);
     await service.save("agent", defaults);
     const result = await service.observe("agent");
@@ -69,17 +71,17 @@ describe("per-Agent risk settings", () => {
     expect(result.policyRevision).toMatch(/^sha256:[0-9a-f]{64}$/);
   });
   it.each([
-    { trading_enabled: 2 }, { trading_enabled: true }, { trading_enabled: undefined },
-    { allowed_instruments: undefined }, { allowed_instruments: "null" }, { allowed_instruments: '"BTC"' },
-    { allowed_instruments: "invalid json" }, { allowed_instruments: "[]" }, { allowed_instruments: '["BTC","BTC"]' },
-    { allowed_instruments: '["BTC\\n"]' }, { allowed_instruments: '["xyz:BTC"]' },
-    { max_order_notional: undefined }, { max_order_notional: "" }, { max_order_notional: 100 },
-    { max_order_notional: "0" }, { max_order_notional: "1e3" }, { max_order_notional: "1\\n" },
-    { max_total_notional: "NaN" }, { max_total_notional: "-1" }, { max_total_notional: "1".repeat(81) },
-    { updated_at: undefined }, { updated_at: -1 }, { updated_at: 1.5 }, { updated_at: "1000" }, { updated_at: Number.MAX_SAFE_INTEGER + 1 },
+    { tradingEnabled: 2 }, { tradingEnabled: 1 }, { tradingEnabled: undefined },
+    { allowedInstruments: undefined }, { allowedInstruments: "null" }, { allowedInstruments: '"BTC"' },
+    { allowedInstruments: "invalid json" }, { allowedInstruments: "[]" }, { allowedInstruments: '["BTC","BTC"]' },
+    { allowedInstruments: '["BTC\\n"]' }, { allowedInstruments: '["xyz:BTC"]' },
+    { maxOrderNotional: undefined }, { maxOrderNotional: "" }, { maxOrderNotional: 100 },
+    { maxOrderNotional: "0" }, { maxOrderNotional: "1e3" }, { maxOrderNotional: "1\\n" },
+    { maxTotalNotional: "NaN" }, { maxTotalNotional: "-1" }, { maxTotalNotional: "1".repeat(81) },
+    { updatedAt: undefined }, { updatedAt: -1 }, { updatedAt: 1.5 }, { updatedAt: "1000" }, { updatedAt: Number.MAX_SAFE_INTEGER + 1 },
   ])("does not publish malformed stored authority: %j", async (patch) => {
-    vi.spyOn(f.db, "get").mockResolvedValue({ trading_enabled: 1, allowed_instruments: null, max_order_notional: null, max_total_notional: null, updated_at: 1000, ...patch });
-    const result = await new RiskSettingsService(f.db).observe("agent");
+    const raw = { tradingEnabled: true, allowedInstruments: null, maxOrderNotional: null, maxTotalNotional: null, updatedAt: 1000, ...patch };
+    const result = await observeHostRisk("agent", async () => raw);
     expect(Check(HostRiskSchema, result)).toBe(true);
     expect(result).toMatchObject({ status: "malformed", policyRevision: null,
       tradingEnabled: { status: "unknown", value: null }, allowedInstruments: { status: "unknown", value: null },
@@ -87,7 +89,7 @@ describe("per-Agent risk settings", () => {
     });
   });
   it("keeps read failures unknown without leaking errors or using missing-row defaults", async () => {
-    vi.spyOn(f.db, "get").mockRejectedValue(new Error("private SQL failure"));
+    vi.spyOn(f.db, "documents").mockRejectedValue(new Error("private SQL failure"));
     const result = await new RiskSettingsService(f.db).observe("agent");
     expect(Check(HostRiskSchema, result)).toBe(true);
     expect(result).toMatchObject({ status: "read_failed", policyRevision: null, updatedAt: null,
@@ -106,8 +108,8 @@ describe("per-Agent risk settings", () => {
   });
   it("notifies once for each successful save, after the transaction commits", async () => {
     let committed = false;
-    const transaction = f.db.transaction.bind(f.db);
-    vi.spyOn(f.db, "transaction").mockImplementation(async (callback) => {
+    const transaction = f.db.documents.bind(f.db);
+    vi.spyOn(f.db, "documents").mockImplementation(async (callback) => {
       const result = await transaction(callback);
       committed = true;
       return result;
@@ -136,7 +138,7 @@ describe("per-Agent risk settings", () => {
     expect(await service.get("agent")).toEqual(defaults);
     await expect(service.save("foreign", defaults)).rejects.toThrow();
     for (const state of ["stopping", "stopped"]) {
-      await f.db.run("UPDATE hv_agents SET state=? WHERE id='agent'", state);
+      await f.db.documents((tx) => updateAgent(tx, "agent", { state: state as "stopping" | "stopped" }));
       await expect(service.save("agent", defaults)).rejects.toMatchObject({ status: 409 });
     }
     expect(changed).not.toHaveBeenCalled();
@@ -146,9 +148,10 @@ describe("per-Agent risk settings", () => {
     const service = new RiskSettingsService(f.db, changed);
     await service.save("agent", { ...defaults, maxOrderNotional: "100" });
     changed.mockClear();
-    await f.db.exec("CREATE TEMP TRIGGER reject_risk_save BEFORE UPDATE ON hv_risk_settings BEGIN SELECT RAISE(ABORT, 'risk write failed'); END");
+    const rejected = vi.spyOn(f.db, "documents").mockRejectedValueOnce(new Error("risk write failed"));
     await expect(service.save("agent", { ...defaults, maxOrderNotional: "200" })).rejects.toThrow("risk write failed");
     expect(changed).not.toHaveBeenCalled();
+    rejected.mockRestore();
     expect(await service.get("agent")).toEqual({ ...defaults, maxOrderNotional: "100" });
   });
 });

@@ -1,6 +1,8 @@
+import { copyDocumentValue } from "../db/document-value.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { SharedDatabase } from "../db/shared-database.js";
-import type { SqliteExecutor } from "@earendil-works/pi-durable/storage/sqlite";
+import { defineDoc, defineDocFamily, type Tx } from "@earendil-works/pi-durable";
+import { memoryDocuments, type MemoryPublication } from "../memory/documents.js";
 import { AgentError } from "../agents/agent-input.js";
 
 export const artifactTypes = ["text/markdown", "text/plain", "text/csv", "application/json", "image/png", "image/jpeg", "image/webp"] as const;
@@ -13,30 +15,40 @@ export interface ArtifactMeta {
   tags: string[]; instrument: string; interval: string; createdAt: number; expiresAt: number | null;
   conversationId: number | null; taskId: number | null; protectedByMemory?: boolean;
 }
-interface Row extends Omit<ArtifactMeta, "tags" | "protectedByMemory"> { tags: string; protectedByMemory: number }
-const columns = `id,agent_id AS agentId,title,description,media_type AS mediaType,size,tags,instrument,interval,created_at AS createdAt,expires_at AS expiresAt,conversation_id AS conversationId,task_id AS taskId,EXISTS(SELECT 1 FROM hv_memory_artifacts m WHERE m.agent_id=a.agent_id AND (m.artifact_id=a.id OR m.artifact_id IN(SELECT parent FROM hv_artifact_links WHERE child=a.id))) AS protectedByMemory`;
-// Only a one-level report -> attachment graph is allowed. An unexpired report
-// protects its children even when their own temporary retention has elapsed.
-export const artifactVisibleSql = `(a.expires_at IS NULL OR a.expires_at>? OR EXISTS(SELECT 1 FROM hv_memory_artifacts m WHERE m.agent_id=a.agent_id AND m.artifact_id=a.id) OR EXISTS(SELECT 1 FROM hv_artifact_links l JOIN hv_artifacts p ON p.id=l.parent WHERE l.child=a.id AND (p.expires_at IS NULL OR p.expires_at>? OR EXISTS(SELECT 1 FROM hv_memory_artifacts m WHERE m.agent_id=p.agent_id AND m.artifact_id=p.id))))`;
-const visible = artifactVisibleSql;
-const memoryProtected = `SELECT 1 FROM hv_memory_artifacts m WHERE m.agent_id=? AND (m.artifact_id=? OR m.artifact_id IN (SELECT parent FROM hv_artifact_links WHERE child=?)) LIMIT 1`;
-const meta = (row: Row): ArtifactMeta => ({ ...row, tags: JSON.parse(row.tags) as string[], protectedByMemory: Boolean(row.protectedByMemory) });
+type ArtifactRecord = Omit<ArtifactMeta, "protectedByMemory"> & {attachments: string[]};
+/** Small, Agent-scoped metadata and replay receipts. Never contains artifact bytes. */
+export const artifactDocuments = defineDocFamily<{items: ArtifactRecord[]; receipts: Record<string, {id: string; hash: string}>}, null>({kind: "hv.artifacts", scope: "session", family: true, version: 1, initial: () => ({items: [], receipts: {}}), checkpointWhen: () => true});
+const artifactAgentIndex = defineDoc({kind: "hv.artifact-agents", scope: "session", version: 1, initial: () => ({agentIds: [] as string[]}), checkpointWhen: () => true});
+/** One immutable payload per document; metadata operations never hydrate it. */
+export const artifactPayloadDocuments = defineDocFamily<{base64: string | null}, null>({kind: "hv.artifact-payload", scope: "session", family: true, version: 1, initial: () => ({base64: null}), checkpointWhen: () => true});
+export const artifactPayloadKey = (agentId: string, id: string) => JSON.stringify([agentId,id]);
+export function artifactProtected(items: readonly ArtifactRecord[], memories: readonly MemoryPublication[], id: string) {
+  return memories.some(memory => memory.artifactIds.includes(id) || items.some(parent => memory.artifactIds.includes(parent.id) && parent.attachments.includes(id)));
+}
+export function artifactVisible(items: readonly ArtifactRecord[], memories: readonly MemoryPublication[], id: string, now: number): boolean {
+  const item = items.find(item => item.id === id);
+  return !!item && (item.expiresAt === null || item.expiresAt > now || artifactProtected(items, memories, id) || items.some(parent => parent.attachments.includes(id) && (parent.expiresAt === null || parent.expiresAt > now || artifactProtected(items, memories, parent.id))));
+}
 const maxBytes = 5 * 1024 * 1024;
 function text(value: string, max: number, label: string) { if (typeof value !== "string" || value.length > max) throw new AgentError(`Invalid ${label}`); return value.trim(); }
 
-/** Payloads are immutable, root-Agent scoped and never stored in Pi documents. */
+/** Immutable payloads and metadata share the application Durable document store. */
 export class ArtifactService {
   constructor(private readonly db: SharedDatabase) {}
-  private async cleanupTx(tx: SqliteExecutor, now: number) {
-    // Delete expired parents first; child references no longer protect them.
-    await tx.run(`DELETE FROM hv_artifacts WHERE id IN(SELECT a.id FROM hv_artifacts a WHERE NOT ${visible} LIMIT 100)`, now, now);
+  private async cleanupTx(tx: Tx, now: number) {
+    const index = await tx.doc(artifactAgentIndex);
+    let remaining = 100;
+    for (const agentId of index.agentIds) {
+      const state = await tx.doc(artifactDocuments,agentId,null), items = state.items;
+      const memories = (await tx.doc(memoryDocuments, agentId, null)).publications;
+      const expired = new Set(items.filter(item => !artifactVisible(items,memories,item.id,now) && remaining-- > 0).map(item => item.id));
+      for (const id of expired) await tx.retireDoc(artifactPayloadDocuments,artifactPayloadKey(agentId,id));
+      if (expired.size) state.items = items.filter(item => !expired.has(item.id));
+      if (remaining <= 0) break;
+    }
   }
-  async cleanup(now = Date.now()) {
-    await this.db.transaction((tx) => this.cleanupTx(tx, now));
-    // No implicit rebuild of an existing NONE database. Fresh profiles can
-    // reclaim space in small batches; WAL checkpointing remains separate.
-    await this.db.all("PRAGMA incremental_vacuum(256)");
-  }
+
+  async cleanup(now = Date.now()) { await this.db.documents(tx => this.cleanupTx(tx, now)); }
   async create(agentId: string, operationKey: string, input: ArtifactInput, producer: { conversationId?: number; taskId?: number } = {}) {
     const title = text(input.title, 160, "title");
     if (!title || !artifactTypes.includes(input.mediaType)) throw new AgentError("Invalid artifact type/title");
@@ -62,10 +74,12 @@ export class ArtifactService {
     if (attachments.length > 20 || attachments.some((id) => !/^[a-f0-9-]{36}$/.test(id))) throw new AgentError("Invalid attachments (maximum 20)");
     if (attachments.length && input.mediaType !== "text/markdown") throw new AgentError("Only Markdown reports may contain attachments");
     const hash = createHash("sha256").update(JSON.stringify({ title, description, mediaType: input.mediaType, tags, instrument, interval, attachments, retained: Boolean(input.retained) })).update(payload).digest("hex");
-    return this.db.transaction(async (tx) => {
-      const existing = await tx.get<{ id: string; request_hash: string }>("SELECT artifact_id AS id,request_hash FROM hv_artifact_receipts WHERE agent_id=? AND operation_key=?", agentId, operationKey);
+    return this.db.documents(async (tx) => {
+      const state = await tx.doc(artifactDocuments,agentId,null);
+      const receiptKey = JSON.stringify(operationKey);
+      const existing = state.receipts[receiptKey];
       if (existing) {
-        if (existing.request_hash !== hash) throw new AgentError("Artifact operation key reused with different content", 409);
+        if (existing.hash !== hash) throw new AgentError("Artifact operation key reused with different content", 409);
         return this.metadata(tx, agentId, existing.id);
       }
       await this.cleanupTx(tx, Date.now());
@@ -73,41 +87,50 @@ export class ArtifactService {
         const child = await this.metadata(tx, agentId, id);
         if (child.mediaType === "text/markdown") throw new AgentError("Nested reports are not supported");
       }
-      const usage = await tx.get<{ bytes: number; total: number }>("SELECT coalesce(sum(size),0) AS bytes,count(*) AS total FROM hv_artifacts WHERE agent_id=?", agentId);
-      if ((usage?.bytes ?? 0) + payload.length > 100 * 1024 * 1024 || (usage?.total ?? 0) >= 2000) throw new AgentError("Agent artifact quota reached. Delete old artifacts.", 409);
+      const library = state.items;
+      if (library.reduce((sum,item) => sum + item.size,0) + payload.length > 100 * 1024 * 1024 || library.length >= 2000) throw new AgentError("Agent artifact quota reached. Delete old artifacts.", 409);
       const id = randomUUID(), now = Date.now();
-      await tx.run(`INSERT INTO hv_artifacts(id,agent_id,title,description,media_type,payload,size,tags,instrument,interval,conversation_id,task_id,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, agentId, title, description, input.mediaType, payload, payload.length, JSON.stringify(tags), instrument, interval, producer.conversationId ?? null, producer.taskId ?? null, now, input.retained ? null : now + 7 * 86400_000);
-      await tx.run("INSERT INTO hv_artifact_receipts(agent_id,operation_key,request_hash,artifact_id) VALUES (?,?,?,?)", agentId, operationKey, hash, id);
-      for (const child of attachments) await tx.run("INSERT INTO hv_artifact_links(parent,child) VALUES (?,?)", id, child);
+      const index = await tx.doc(artifactAgentIndex);
+      if (!index.agentIds.includes(agentId)) index.agentIds.push(agentId);
+      (await tx.doc(artifactPayloadDocuments,artifactPayloadKey(agentId,id),null)).base64 = payload.toString("base64");
+      library.push({id,agentId,title,description,mediaType: input.mediaType,size: payload.length,tags,instrument,interval,conversationId: producer.conversationId ?? null,taskId: producer.taskId ?? null,createdAt: now,expiresAt: input.retained ? null : now + 7 * 86400_000,attachments});
+      state.receipts[receiptKey] = {id,hash};
       return this.metadata(tx, agentId, id);
     });
   }
   /** Trusted tool task identity is immutable; reuse its original exported snapshot. */
   async operation(agentId: string, operationKey: string) {
-    return this.db.transaction(async (tx) => {
-      const receipt = await tx.get<{ id: string }>("SELECT artifact_id AS id FROM hv_artifact_receipts WHERE agent_id=? AND operation_key=?", agentId, operationKey);
+    return this.db.documents(async (tx) => {
+      const receipt = (await tx.doc(artifactDocuments,agentId,null)).receipts[JSON.stringify(operationKey)];
       return receipt ? this.metadata(tx, agentId, receipt.id) : undefined;
     });
   }
-  private async metadata(tx: SqliteExecutor, agentId: string, id: string) {
-    const now = Date.now();
-    const row = await tx.get<Row>(`SELECT ${columns} FROM hv_artifacts a WHERE a.agent_id=? AND a.id=? AND ${visible}`, agentId, id, now, now);
-    if (!row) throw new AgentError("Artifact unavailable or expired", 404);
-    return meta(row);
+  private async metadata(tx: Tx, agentId: string, id: string): Promise<ArtifactMeta> {
+    const items = (await tx.doc(artifactDocuments,agentId,null)).items;
+    const memories = (await tx.doc(memoryDocuments, agentId, null)).publications;
+    if (!artifactVisible(items, memories, id, Date.now())) throw new AgentError("Artifact unavailable or expired",404);
+    const {attachments: _attachments, ...item} = items.find(item => item.id === id)!;
+    void _attachments;
+    return copyDocumentValue({...item, protectedByMemory: artifactProtected(items, memories, id)});
   }
   async list(agentId: string, filters: { offset?: number; instrument?: string; interval?: string; tag?: string; query?: string } = {}) {
     const offset = filters.offset ?? 0;
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > 10000) throw new AgentError("Invalid artifact offset");
-    const now = Date.now();
-    const rows = await this.db.all<Row>(`SELECT ${columns} FROM hv_artifacts a WHERE agent_id=? AND ${visible} AND (?='' OR instrument=?) AND (?='' OR interval=?) AND (?='' OR EXISTS(SELECT 1 FROM json_each(a.tags) WHERE value=?)) AND (?='' OR instr(lower(title||' '||description),lower(?))>0) ORDER BY created_at DESC,id DESC LIMIT 51 OFFSET ?`, agentId, now, now, filters.instrument ?? "", filters.instrument ?? "", filters.interval ?? "", filters.interval ?? "", filters.tag ?? "", filters.tag ?? "", filters.query ?? "", filters.query ?? "", offset);
-    return { items: rows.slice(0, 50).map(meta), nextOffset: rows.length > 50 ? offset + 50 : null };
+    return this.db.documents(async tx => {
+      const items = (await tx.doc(artifactDocuments,agentId,null)).items;
+      const memories = (await tx.doc(memoryDocuments, agentId, null)).publications;
+      const page = items.filter(item => artifactVisible(items, memories, item.id, Date.now()) && (!filters.instrument || item.instrument === filters.instrument) && (!filters.interval || item.interval === filters.interval) && (!filters.tag || item.tags.includes(filters.tag)) && (!filters.query || (item.title + " " + item.description).toLowerCase().includes(filters.query.toLowerCase()))).sort((a,b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id)).slice(offset,offset+51);
+      return {items: await Promise.all(page.slice(0,50).map(item => this.metadata(tx,agentId,item.id))), nextOffset: page.length > 50 ? offset+50 : null};
+    });
   }
   async get(agentId: string, id: string) {
-    return this.db.transaction(async (tx) => {
-      const item = await this.metadata(tx, agentId, id);
-      const row = (await tx.get<{ payload: Uint8Array }>("SELECT payload FROM hv_artifacts WHERE id=? AND agent_id=?", id, agentId))!;
-      const attachments = await tx.all<{ id: string; title: string; mediaType: string }>("SELECT a.id,a.title,a.media_type AS mediaType FROM hv_artifact_links l JOIN hv_artifacts a ON a.id=l.child WHERE l.parent=? AND a.agent_id=?", id, agentId);
-      return { ...item, payload: Buffer.from(row.payload), attachments };
+    return this.db.documents(async tx => {
+      const item = await this.metadata(tx,agentId,id);
+      const items = (await tx.doc(artifactDocuments,agentId,null)).items;
+      const row = items.find(item => item.id === id)!;
+      const payload = (await tx.doc(artifactPayloadDocuments,artifactPayloadKey(agentId,id),null)).base64;
+      if (payload === null) throw new Error("Artifact metadata has no payload");
+      return {...item,payload: Buffer.from(payload,"base64"),attachments: items.filter(item => row.attachments.includes(item.id)).map(({id,title,mediaType}) => ({id,title,mediaType}))};
     });
   }
   async read(agentId: string, id: string, offset = 0, limit = 16000) {
@@ -117,19 +140,29 @@ export class ArtifactService {
     return { ...item, attachments, content: content?.slice(offset, offset + limit) ?? null, nextOffset: content && offset + limit < content.length ? offset + limit : null };
   }
   async retention(agentId: string, id: string, retained: boolean) {
-    await this.db.transaction(async (tx) => {
-      await this.metadata(tx, agentId, id);
-      if (!retained && await tx.get(memoryProtected, agentId, id, id)) throw new AgentError("Artifact is evidence referenced by a memory; retention cannot be removed.", 409);
-      await tx.run("UPDATE hv_artifacts SET expires_at=? WHERE agent_id=? AND id=?", retained ? null : Date.now() + 7 * 86400_000, agentId, id);
+    await this.db.documents(async tx => {
+      const item = await this.metadata(tx,agentId,id);
+      if (!retained && item.protectedByMemory) throw new AgentError("Artifact is evidence referenced by a memory; retention cannot be removed.",409);
+      (await tx.doc(artifactDocuments,agentId,null)).items.find(item => item.id === id)!.expiresAt = retained ? null : Date.now()+7*86400_000;
     });
   }
   async remove(agentId: string, id: string) {
-    await this.db.transaction(async (tx) => {
-      await this.metadata(tx, agentId, id);
-      if (await tx.get(memoryProtected, agentId, id, id)) throw new AgentError("Artifact is evidence referenced by a memory and cannot be deleted.", 409);
-      const ref = await tx.get("SELECT l.parent FROM hv_artifact_links l JOIN hv_artifacts p ON p.id=l.parent WHERE l.child=? AND (p.expires_at IS NULL OR p.expires_at>? OR EXISTS(SELECT 1 FROM hv_memory_artifacts m WHERE m.agent_id=p.agent_id AND m.artifact_id=p.id)) LIMIT 1", id, Date.now());
-      if (ref) throw new AgentError("Artifact is attached to a report. Delete the report first.", 409);
-      await tx.run("DELETE FROM hv_artifacts WHERE agent_id=? AND id=?", agentId, id);
+    await this.db.documents(async tx => {
+      const item = await this.metadata(tx,agentId,id);
+      if (item.protectedByMemory) throw new AgentError("Artifact is evidence referenced by a memory and cannot be deleted.",409);
+      const state = await tx.doc(artifactDocuments,agentId,null), items = state.items;
+      const memories = (await tx.doc(memoryDocuments,agentId,null)).publications;
+      if (items.some(parent => parent.attachments.includes(id) && artifactVisible(items,memories,parent.id,Date.now()))) throw new AgentError("Artifact is attached to a report. Delete the report first.",409);
+      state.items = items.filter(item => item.id !== id);
+      await tx.retireDoc(artifactPayloadDocuments,artifactPayloadKey(agentId,id));
     });
   }
+}
+
+export async function deleteArtifactDocuments(tx: Tx, agentId: string) {
+  const state = await tx.doc(artifactDocuments,agentId,null);
+  for (const item of state.items) await tx.retireDoc(artifactPayloadDocuments,artifactPayloadKey(agentId,item.id));
+  await tx.retireDoc(artifactDocuments,agentId);
+  const index = await tx.doc(artifactAgentIndex);
+  index.agentIds = index.agentIds.filter(id => id !== agentId);
 }

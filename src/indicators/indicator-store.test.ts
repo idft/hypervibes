@@ -3,9 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDatabase } from "../db/database.js";
-import { migrateApplication } from "../db/migrations.js";
+import { seedIndicatorAgents } from "../indicators/test-fixture.js";
 import { SharedDatabase } from "../db/shared-database.js";
 import { IndicatorStore } from "./indicator-store.js";
+import { IndicatorDocuments, deleteAgentIndicators } from "../db/indicator-schema.js";
+import { deleteAgent } from "../db/agent-schema.js";
 import type { IndicatorSaveRequest } from "./contracts.js";
 
 const request: IndicatorSaveRequest = { name: "Test", description: "description", interpretation: "Not an order", source: '//@version=6\nindicator("Test")\nplot(close)', validation: { coin: "BTC", interval: "1h", start: 0, end: 3600_000 } };
@@ -14,10 +16,9 @@ const metadata = { inputs: [], overlay: false };
 let directory: string, database: SharedDatabase, store: IndicatorStore;
 beforeEach(async () => {
   directory = mkdtempSync(join(tmpdir(), "hv-indicators-"));
-  const connection = openDatabase(join(directory, "test.sqlite")); migrateApplication(connection);
+  const connection = openDatabase(join(directory, "test.sqlite"));
   database = new SharedDatabase(connection); store = new IndicatorStore(database);
-  await database.run("INSERT INTO hv_users(id,name,email) VALUES ('owner','Owner','owner@example.test')");
-  for (const id of ["a", "b"]) await database.run("INSERT INTO hv_agents(id,user_id,name,creation_request_id,created_at,updated_at) VALUES (?,'owner',?,?,0,0)", id, id, id);
+  await seedIndicatorAgents(database);
 });
 afterEach(async () => { await database.close(); rmSync(directory, { recursive: true, force: true }); });
 const save = (key: string, input = request, validate = async () => metadata) => store.save("a", input, key, actor, validate);
@@ -61,14 +62,14 @@ describe("Agent-owned immutable indicator source versions", () => {
     const first = await save("create");
     await expect(save("invalid", { ...request, indicatorId: first.indicatorId, expectedVersion: 1, source: request.source + "\n// invalid runtime" }, async () => { throw new Error("Runtime failure"); })).rejects.toThrow("Runtime failure");
     expect((await store.get("a", first.indicatorId)).descriptor.version).toBe(1);
-    expect(await database.get("SELECT * FROM hv_indicator_operations WHERE key='invalid'")).toBeUndefined();
+    expect(await database.documents(async (tx) => Boolean((await tx.doc(IndicatorDocuments, "a", null)).operations[JSON.stringify("invalid")]))).toBe(false);
   });
-  it("does not hold SQL while validating; exactly one concurrent source update wins", async () => {
+  it("does not hold the document commit while validating; exactly one concurrent source update wins", async () => {
     const first = await save("create");
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const update = { ...request, indicatorId: first.indicatorId, expectedVersion: 1, source: request.source + "\n// next" };
-    const validate = async () => { await database.get("SELECT 1"); await gate; return metadata; };
+    const validate = async () => { await store.assertAgent("a"); await gate; return metadata; };
     const one = save("one", update, validate), two = save("two", update, validate);
     const results = Promise.allSettled([one, two]);
     release();
@@ -79,9 +80,9 @@ describe("Agent-owned immutable indicator source versions", () => {
   });
   it("rechecks Agent lifetime after validation and cascades application rows", async () => {
     const first = await save("create");
-    const validate = async () => { await database.run("DELETE FROM hv_agents WHERE id='a'"); return metadata; };
+    const validate = async () => { await database.documents(async (tx) => { await deleteAgentIndicators(tx, "a"); await deleteAgent(tx, "a"); }); return metadata; };
     await expect(save("deleted", { ...request, indicatorId: first.indicatorId, expectedVersion: 1, source: request.source + "\n// next" }, validate)).rejects.toMatchObject({ status: 404 });
-    for (const table of ["hv_indicators", "hv_indicator_versions", "hv_indicator_operations"]) expect(await database.all(`SELECT * FROM ${table}`)).toEqual([]);
+    expect(await database.documents(async (tx) => Object.keys((await tx.doc(IndicatorDocuments, "a", null)).definitions))).toEqual([]);
   });
   it("enforces definition and source-version quotas without pruning history", async () => {
     const first = await save("first");

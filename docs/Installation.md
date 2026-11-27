@@ -6,6 +6,15 @@ slug: /installation
 
 HyperVibes runs from the published npm package, a container image, or source.
 
+The document-based storage version requires a fresh database and is not an
+in-place upgrade of the previous SQL version. No migration or import is provided.
+Back up old data and secrets separately. Use a new data file or container volume,
+and do not reuse an old `APP_SQLITE_PATH` override.
+
+A fresh database does not cancel live exchange orders or close positions. Stop
+the old Agents and reconcile outstanding orders with Hyperliquid before you
+let a new Agent trade the same account.
+
 ## NPX
 
 NPX is the quickest way to run HyperVibes on your own computer. Install
@@ -66,7 +75,7 @@ container; this does not require exposing the host port publicly.
 
 The named volume holds both the SQLite database and generated secrets:
 
-- Database: `/var/lib/hypervibes/data/hypervibes/hypervibes.sqlite`
+- Database: `/var/lib/hypervibes/data/hypervibes/hypervibes-documents.sqlite`
 - Secrets: `/var/lib/hypervibes/config/hypervibes/config.json`
 
 Back up the complete volume with the app stopped. Keep it when replacing the
@@ -77,8 +86,9 @@ generated replacements. Bind mounts must be writable by container UID/GID 1000.
 The `/tmp` cache is disposable. Shutdown waits for running agent work; the
 example allows 31 minutes before the container runtime forces termination.
 
-To upgrade, back up the volume, update the image version in `compose.yaml`, and
-run `docker compose pull && docker compose up -d`.
+For later updates within the document-based version, back up the volume, update
+the image version in `compose.yaml`, and run `docker compose pull && docker compose up -d`.
+Do not use this procedure to convert an old SQL installation.
 
 ## Desktop app
 

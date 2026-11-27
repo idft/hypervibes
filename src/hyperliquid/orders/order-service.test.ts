@@ -1,4 +1,5 @@
-import { eq } from "drizzle-orm";
+import { privateKeyToAccount } from "viem/accounts";
+import { orderDocuments, OrderIndex, ExchangeNonce } from "./order-store.js";
 import { HttpTransport } from "@nktkas/hyperliquid";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,10 +7,8 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { openDatabase } from "../../db/database.js";
-import { migrateApplication } from "../../db/migrations.js";
-import { SharedDatabase, applicationDatabase } from "../../db/shared-database.js";
-import { hvUsers } from "../../db/auth-schema.js";
-import { hvAgents } from "../../db/agent-schema.js";
+import { SharedDatabase } from "../../db/shared-database.js";
+import { insertAgent, updateAgent } from "../../db/agent-schema.js";
 import { OrderService, type OrderBindings } from "./order-service.js";
 import { HyperliquidError } from "../errors.js";
 import type { OrderInput } from "./order-contracts.js";
@@ -39,12 +38,10 @@ describe("durable order gateway", () => {
   const submit = (request_id = "request-1", orders = [order]) => service.submit("owner", agentId, { request_id, orders });
   beforeEach(async () => {
     directory = mkdtempSync(join(tmpdir(), "hv-orders-"));
-    const connection = openDatabase(join(directory, "app.sqlite")); migrateApplication(connection);
+    const connection = openDatabase(join(directory, "app.sqlite"));
     database = new SharedDatabase(connection);
     agentId = randomUUID();
-    const db = applicationDatabase(database);
-    await db.insert(hvUsers).values({ id: "owner", name: "Owner", email: "owner@example.test" }).run();
-    await db.insert(hvAgents).values({ id: agentId, userId: "owner", name: "Trader", state: "ready", tradingAccountAddress: account, creationRequestId: randomUUID(), createdAt: 1, updatedAt: 1 }).run();
+    await database.documents((tx) => insertAgent(tx, { id: agentId, userId: "owner", name: "Trader", state: "ready", enabled: true, conversationId: null, initialProvider: null, initialModelId: null, error: null, tradingAccountAddress: account, creationRequestId: randomUUID(), createdAt: 1, updatedAt: 1 }));
     bindings = {
       account: vi.fn(async (user, agent) => { if (user !== "owner" || agent !== agentId) throw new HyperliquidError("Agent not found", 404); return account; }),
       authority: vi.fn(async () => ({ account, privateKey, vaultAddress: account as `0x${string}`, builder })),
@@ -71,7 +68,7 @@ describe("durable order gateway", () => {
   it("blocks every model mutation while disabled, including prepared retries, but keeps reads available", async () => {
     vi.spyOn(service.store, "begin").mockRejectedValueOnce(new Error("before send"));
     await expect(submit("prepared")).rejects.toThrow("before send");
-    await applicationDatabase(database).update(hvAgents).set({ enabled: false }).where(eq(hvAgents.id, agentId)).run();
+    await database.documents((tx) => updateAgent(tx, agentId, { enabled: false }));
     await expect(submit("prepared")).rejects.toMatchObject({ status: 409 });
     await expect(submit("reduction", [{ ...order, reduce_only: true }])).rejects.toMatchObject({ status: 409 });
     await expect(service.cancel("owner", agentId, { request_id: "cancel", orders: [{ symbol: "BTC", oid: "123" }] })).rejects.toMatchObject({ status: 409 });
@@ -82,7 +79,7 @@ describe("durable order gateway", () => {
 
   it.each(["0.002", "-0.002"])("closes live signed size %s reduce-only while disabled and never resubmits an old operation", async (szi) => {
     positions = [{ coin: "BTC", szi }];
-    await applicationDatabase(database).update(hvAgents).set({ enabled: false }).where(eq(hvAgents.id, agentId)).run();
+    await database.documents((tx) => updateAgent(tx, agentId, { enabled: false }));
     exchange.mockImplementation(async () => {
       positions = [];
       return receipt([{ filled: { oid: 123, totalSz: "0.002", avgPx: "100000" } }]);
@@ -98,7 +95,7 @@ describe("durable order gateway", () => {
   });
 
   it("cancels one external order while paused and deduplicates concurrent requests and restarts", async () => {
-    await applicationDatabase(database).update(hvAgents).set({ enabled: false }).where(eq(hvAgents.id, agentId)).run();
+    await database.documents((tx) => updateAgent(tx, agentId, { enabled: false }));
     status.mockResolvedValue({ status: "order", order: { order: remote(), status: "open", statusTimestamp: 1 } });
     exchange.mockResolvedValue(receipt(["success"], "cancel"));
     const cancel = () => service.cancelOrder("owner", agentId, "BTC", "123", "manual-cancel");
@@ -147,7 +144,7 @@ describe("durable order gateway", () => {
     status.mockResolvedValue({ status: "order", order: { order: remote(), status: "open", statusTimestamp: 1 } });
     exchange.mockRejectedValue(new Error("lost cancel response"));
     const first = await service.cancel("owner", agentId, { request_id: "shared-cancel", orders: [{ symbol: "BTC", oid: "123" }] });
-    await applicationDatabase(database).update(hvAgents).set({ enabled: false }).where(eq(hvAgents.id, agentId)).run();
+    await database.documents((tx) => updateAgent(tx, agentId, { enabled: false }));
     const retried = await service.cancelOrder("owner", agentId, "BTC", "123", "shared-cancel");
     expect(retried).toMatchObject({ operationId: first.operationId, uncertain: true, results: [{ commandStatus: "unknown" }] });
     status.mockResolvedValue({ status: "order", order: { order: remote(), status: "canceled", statusTimestamp: 2 } });
@@ -167,7 +164,7 @@ describe("durable order gateway", () => {
     await expect(cancel("BTC", "123")).rejects.toMatchObject({ status: 409 });
     expect(status).toHaveBeenCalledWith({ type: "orderStatus", user: account, oid: 123 });
     expect(exchange).not.toHaveBeenCalled();
-    expect(await database.all("SELECT * FROM hv_order_requests")).toEqual([]);
+    expect(await database.documents(async (tx) => (await tx.doc(OrderIndex)).requests.map((r) => ({ ...r })))).toEqual([]);
   });
 
   it("rejects invalid operator request IDs and missing or changed account authority", async () => {
@@ -219,7 +216,7 @@ describe("durable order gateway", () => {
     exchange.mockImplementationOnce(async () => { await held; return receipt([{ resting: { oid: 123 } }]); });
     const submitting = submit();
     await vi.waitFor(() => expect(exchange).toHaveBeenCalledOnce());
-    await applicationDatabase(database).update(hvAgents).set({ enabled: false }).where(eq(hvAgents.id, agentId)).run();
+    await database.documents((tx) => updateAgent(tx, agentId, { enabled: false }));
     let joined = false;
     const joining = service.quiesce(agentId).then(() => { joined = true; });
     const blocked = expect(submit("blocked")).rejects.toMatchObject({ status: 409 });
@@ -231,7 +228,7 @@ describe("durable order gateway", () => {
 
   it("commits intents before signed transport and deduplicates concurrent requests and restarts", async () => {
     exchange.mockImplementation(async (body) => {
-      expect(await database.get("SELECT id FROM hv_order_actions WHERE state='submitting' AND nonce=?", body.nonce as number)).toBeDefined();
+      expect(await database.documents(async (tx) => (await orderDocuments(tx)).flatMap((d) => d.actions).some((a) => a.state === "submitting" && a.nonce === body.nonce) || undefined)).toBeDefined();
       expect(body).toMatchObject({ vaultAddress: account, action: { type: "order", grouping: "na", builder } });
       expect(body.signature).toMatchObject({ r: expect.stringMatching(/^0x/), s: expect.stringMatching(/^0x/), v: expect.any(Number) });
       return receipt([{ resting: { oid: 123 } }]);
@@ -247,7 +244,7 @@ describe("durable order gateway", () => {
     expect(exchange).toHaveBeenCalledOnce(); service.start();
     expect((await submit()).results[0]!.cloid).toBe(first.results[0]!.cloid);
     expect(exchange).toHaveBeenCalledOnce();
-    expect(JSON.stringify(await database.all("SELECT payload FROM hv_order_actions"))).not.toContain(privateKey);
+    expect(JSON.stringify(await database.documents(async (tx) => (await orderDocuments(tx)).flatMap((d) => d.actions.map((a) => a.payload))))).not.toContain(privateKey);
   });
 
   it("seals per-agent order admission and joins an in-flight exchange submission before deletion", async () => {
@@ -372,7 +369,7 @@ describe("durable order gateway", () => {
     ]) await expect(submit(randomUUID(), [value])).rejects.toThrow();
     expect(() => service.submit("owner", agentId, { request_id: "numeric", orders: [{ ...order, size: 0.1 as unknown as string }] })).toThrow("decimal string");
     expect(exchange).not.toHaveBeenCalled();
-    expect(await database.all("SELECT * FROM hv_order_requests")).toEqual([]);
+    expect(await database.documents(async (tx) => (await tx.doc(OrderIndex)).requests.map((r) => ({ ...r })))).toEqual([]);
   });
 
   it("reads external open orders, refreshes local order status, and bounds events", async () => {
@@ -402,7 +399,7 @@ describe("durable order gateway", () => {
     const prepared = await submit("expired");
     expect(prepared.results[0]!.commandStatus).toBe("not_sent");
     begin.mockRestore();
-    await database.run("UPDATE hv_order_actions SET expires_at = ?", Date.now() - 1);
+    await database.documents(async (tx) => { for (const d of await orderDocuments(tx)) for (const a of d.actions) a.expiresAt = Date.now() - 1; });
     await service.close(); service = new OrderService(database, transport(), bindings); await service.recover(); service.start();
     const result = await submit("expired");
     expect(result.results[0]).toMatchObject({ commandStatus: "not_sent", orderStatus: "not_sent" });
@@ -443,7 +440,7 @@ describe("durable order gateway", () => {
     await submit("one"); await submit("two");
     expect(Number(exchanges[1]!.nonce)).toBeGreaterThan(Number(exchanges[0]!.nonce));
     expect(exchanges[0]).not.toHaveProperty("vaultAddress");
-    expect((await database.all("SELECT * FROM hv_exchange_nonces"))).toHaveLength(1);
+    expect(await database.documents(async (tx) => (await tx.doc(ExchangeNonce, privateKeyToAccount(privateKey as `0x${string}`).address.toLowerCase(), null)).nonce)).toBeGreaterThan(0);
     expect(owner).not.toBe(account);
   });
 

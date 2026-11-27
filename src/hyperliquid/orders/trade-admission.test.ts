@@ -1,15 +1,19 @@
+import { updateAgent } from "../../db/agent-schema.js";
+import { SubagentRunDoc, readSubagentDefinitions, readSubagentRuns, putSubagentDefinition } from "../../agents/subagent-documents.js";
+import { orderDocuments, OrderIndex } from "./order-store.js";
+import { copyDocumentValue } from "../../db/document-value.js";
+import { RiskSettingsDocument } from "../../db/risk-schema.js";
+import { putJournalEntry, flushJournalIndexes } from "../journal-documents.js";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import { HttpTransport } from "@nktkas/hyperliquid";
-import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExecutionContextService } from "../../agents/execution-context.js";
-import { applicationDatabase } from "../../db/shared-database.js";
-import { hvSubagents, type SubagentRow } from "../../db/subagent-schema.js";
+import { type SubagentRow } from "../../db/subagent-schema.js";
 import { memoryFixture } from "../../memory/test-fixture.js";
 import { journalDecisionAudit, windowFillAudit } from "../../memory/decision-audit.js";
 import { OrderService } from "./order-service.js";
-import { RiskSettingsService } from "./risk-settings.js";
+import { RiskSettingsService, observeHostRisk } from "./risk-settings.js";
 import type { OrderInput } from "./order-contracts.js";
 import { Check } from "typebox/value";
 import { HostPreflightSchema } from "./order-preflight.js";
@@ -22,18 +26,21 @@ describe("persisted order admission boundary", () => {
   let btcMid: string, failReads: Set<string>, onMids: (() => Promise<void>) | undefined, authorityReads: number;
   beforeEach(async () => {
     f = await memoryFixture();
-    await f.db.run("UPDATE hv_agents SET state='ready' WHERE id='agent'");
+    await f.db.documents((tx) => updateAgent(tx, "agent", { state: "ready" }));
     now = f.now + 100000; sends = 0; failTransport = false; positions = []; resting = [];
     btcMid = "100000"; failReads = new Set(); onMids = undefined; authorityReads = 0;
     vi.spyOn(Date, "now").mockImplementation(() => now);
-    await f.db.run("INSERT INTO hv_subagents(id,agent_id,kind,name,instructions,provider,model_id,tools,created_at,updated_at) VALUES ('root','agent','orchestrator','Root','Observe','faux','faux',?,0,0)", JSON.stringify(["record_trade_decision", "submit_orders", "cancel_orders", "cancel_all_orders"]));
-    root = (await applicationDatabase(f.db).select().from(hvSubagents).where(eq(hvSubagents.id, "root")).get())!;
+    root = await f.db.documents(async (tx) => {
+      const existing = (await readSubagentDefinitions(tx, "agent"))[0]!;
+      const row: SubagentRow = { ...existing, id: "root", kind: "orchestrator", name: "Root", instructions: "Observe", tools: ["record_trade_decision", "submit_orders", "cancel_orders", "cancel_all_orders"] };
+      await putSubagentDefinition(tx, row); return row;
+    });
     execution = new ExecutionContextService(f.db);
     vi.spyOn(execution, "resolve").mockImplementation(async (_agentId, api) => {
       if (api.conversationId === 2) return { actor: { agentId: "agent", userId: null, subagentId: root.id, runId: null, conversationId: 2, toolTaskId: api.taskId }, config: root };
-      const run = await f.db.get<{ id: string; subagent_id: string; config: string }>("SELECT id,subagent_id,config FROM hv_subagent_runs WHERE agent_id='agent' AND conversation_id=?", api.conversationId);
+      const run = await f.db.documents(async (tx) => (await readSubagentRuns(tx, "agent")).find((r) => r.conversationId === api.conversationId));
       if (!run) throw new Error("Unbound test conversation");
-      return { actor: { agentId: "agent", userId: null, subagentId: run.subagent_id, runId: run.id, conversationId: api.conversationId, toolTaskId: api.taskId }, config: JSON.parse(run.config) as SubagentRow };
+      return { actor: { agentId: "agent", userId: null, subagentId: run.subagentId, runId: run.id, conversationId: api.conversationId, toolTaskId: api.taskId }, config: run.config };
     });
     risk = new RiskSettingsService(f.db);
     vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init: RequestInit) => {
@@ -57,10 +64,12 @@ describe("persisted order admission boundary", () => {
   });
   afterEach(async () => { await service.close(); await f.close(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
   async function authority(config = root, conversation = 2) {
-    if (config.kind === "worker") await f.db.run("UPDATE hv_subagent_runs SET config=? WHERE id=? AND agent_id='agent'", JSON.stringify(config), `run-${config.id}`);
+    if (config.kind === "worker") await f.db.documents(async (tx) => { (await tx.doc(SubagentRunDoc, `run-${config.id}`, null)).value!.config = config; });
     const api = { conversationId: conversation, taskId: 100, getTask: async (id: number) => ({ id, conversationId: conversation }) } as unknown as ToolExecutionApi;
     return { actor: (await execution.resolve("agent", api, context)).actor, handle: await service.executionHandle("agent", api, context) };
   }
+  const provenance = (key: string) => f.db.documents(async (tx) => copyDocumentValue((await orderDocuments(tx)).find((d) => d.request?.requestKey === key)?.provenance));
+  const auditEvents = (source: string) => f.db.documents(async (tx) => copyDocumentValue((await orderDocuments(tx)).flatMap((d) => d.events.filter((e) => e.source === source))));
   const enabled = (patch: Record<string, unknown> = {}) => risk.save("agent", { tradingEnabled: true, allowedInstruments: null, maxOrderNotional: null, maxTotalNotional: null, ...patch });
   it("rejects forged handles and enforces only risk settings before sending", async () => {
     await expect(service.submit("owner", "agent", { request_id: "forged", orders: [protectedOrder] }, undefined, { mode: "user_directed" })).rejects.toThrow("verified model execution");
@@ -82,14 +91,14 @@ describe("persisted order admission boundary", () => {
     const bare = { ...protectedOrder, take_profits: undefined, stop_losses: undefined };
     const result = await service.submit("owner", "agent", { request_id: "prompt-protected", orders: [bare] }, undefined, a.handle);
     expect(result.results[0]!.symbol).toBe("BTC");
-    const analyst = (await applicationDatabase(f.db).select().from(hvSubagents).where(eq(hvSubagents.id, "analyst")).get())!;
+    const analyst = (await f.db.documents(async (tx) => (await readSubagentDefinitions(tx, "agent")).find((r) => r.id === "analyst")))!;
     const b = await authority(analyst, 1);
     await expect(service.submit("owner", "agent", { request_id: "no-tools", orders: [protectedOrder] }, undefined, b.handle)).rejects.toThrow("Order mutation permission not selected");
     expect(sends).toBe(1);
   });
   it("reserves pending/recent local exposure so concurrent workers cannot exceed the total cap", async () => {
     await enabled({ maxTotalNotional: "150" });
-    const worker = (await applicationDatabase(f.db).select().from(hvSubagents).where(eq(hvSubagents.id, "reviewer")).get())!;
+    const worker = (await f.db.documents(async (tx) => (await readSubagentDefinitions(tx, "agent")).find((r) => r.id === "reviewer")))!;
     worker.tools = ["record_trade_decision", "submit_orders"];
     const a = await authority();
     const b = await authority(worker, 3);
@@ -100,18 +109,17 @@ describe("persisted order admission boundary", () => {
     expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
     expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
     expect(sends).toBe(1);
-    expect(await f.db.get("SELECT count(*) AS total FROM hv_order_requests")).toMatchObject({ total: 1 });
+    expect(await f.db.documents(async (tx) => ({ total: (await tx.doc(OrderIndex)).requests.length }))).toMatchObject({ total: 1 });
   });
   it("resolves venue fills to local requests and keeps external/unmatched coverage explicit", async () => {
     await enabled();
     const a = await authority();
     const decision = await f.services().memory.recordDecision(f.analyst, "decision:optional", { topic: "entry", instrument: "BTC", summary: "Entry", content: "Layering rationale", payload: { version: 1, action: "enter", direction: "long", reason: "Strategy", researchRefs: [], plan: "TP/SL" } });
     const result = await service.submit("owner", "agent", { request_id: "attributed-order", decision_ref: decision.ref, orders: [protectedOrder] }, undefined, a.handle);
-    await f.db.run("UPDATE hv_agents SET trading_account_address=? WHERE id='agent'", address);
-    await f.db.run("UPDATE hv_agents SET trading_account_address=? WHERE id='other'", `0x${"cd".repeat(20)}`);
-    await f.db.run("INSERT INTO hv_journal_accounts(account) VALUES (?)", address);
-    for (const [id, raw] of [["local-fill", { oid: 123, cloid: result.results[0]!.cloid }], ["external-fill", { oid: 999 }]] as const) await f.db.run("INSERT INTO hv_journal_entries(account,id,kind,time,data) VALUES (?,?,'fill',?,?)", address, id, now, JSON.stringify({ raw }));
-    await f.db.run("INSERT INTO hv_journal_entries(account,id,kind,time,data) VALUES (?,'trade','trade',?,?)", address, now, JSON.stringify({ parts: [{ eventId: "local-fill" }, { eventId: "external-fill" }] }));
+    await f.db.documents((tx) => updateAgent(tx, "agent", { tradingAccountAddress: address }));
+    await f.db.documents((tx) => updateAgent(tx, "other", { tradingAccountAddress: `0x${"cd".repeat(20)}` }));
+    for (const [id, raw] of [["local-fill", { oid: 123, cloid: result.results[0]!.cloid }], ["external-fill", { oid: 999 }]] as const) await f.db.documents(async (tx) => { await putJournalEntry(tx, address, { id, kind: "fill", time: now, data: JSON.stringify({ raw }), balance: null, active: true, noteCount: 0 }); await flushJournalIndexes(tx); });
+    await f.db.documents(async (tx) => { await putJournalEntry(tx, address, { id: "trade", kind: "trade", time: now, data: JSON.stringify({ parts: [{ eventId: "local-fill" }, { eventId: "external-fill" }] }), balance: null, active: true, noteCount: 0 }); await flushJournalIndexes(tx); });
     const audit = await journalDecisionAudit(f.db, "agent", "trade");
     expect(audit.items).toContainEqual(expect.objectContaining({ fillId: "local-fill", requestId: "attributed-order", decisionRef: decision.ref }));
     expect(audit.items).toContainEqual(expect.objectContaining({ fillId: "external-fill", requestId: null }));
@@ -126,15 +134,15 @@ describe("persisted order admission boundary", () => {
     const a = await authority();
     const submit = { request_id: "origin-entry", orders: [protectedOrder] };
     await service.submit("owner", "agent", submit, undefined, a.handle);
-    const origin = await f.db.get("SELECT p.* FROM hv_order_request_provenance p JOIN hv_order_requests r ON r.id=p.request_id WHERE r.request_key='origin-entry'");
-    expect(origin).toMatchObject({ agent_id: "agent", producer_subagent_id: "root", source_run_id: null, conversation_id: 2, tool_task_id: 100 });
+    const origin = await provenance("origin-entry");
+    expect(origin).toMatchObject({ agentId: "agent", producerSubagentId: "root", sourceRunId: null, conversationId: 2, toolTaskId: 100 });
     await service.submit("owner", "agent", submit, undefined, a.handle);
-    expect(await f.db.get("SELECT p.* FROM hv_order_request_provenance p JOIN hv_order_requests r ON r.id=p.request_id WHERE r.request_key='origin-entry'")).toEqual(origin);
+    expect(await provenance("origin-entry")).toEqual(origin);
     // Empty cancel-all still records who captured the empty target set.
     await service.cancelAll("owner", "agent", { request_id: "origin-cancel" }, undefined, a.handle);
-    expect(await f.db.get("SELECT p.producer_subagent_id,p.tool_task_id FROM hv_order_request_provenance p JOIN hv_order_requests r ON r.id=p.request_id WHERE r.request_key='origin-cancel'")).toMatchObject({ producer_subagent_id: "root", tool_task_id: 100 });
+    expect(await provenance("origin-cancel")).toMatchObject({ producerSubagentId: "root", toolTaskId: 100 });
     await expect(service.cancelAll("owner", "agent", { request_id: "forged-cancel" }, undefined, {})).rejects.toThrow("verified model execution");
-    expect(await f.db.get("SELECT id FROM hv_order_requests WHERE request_key='forged-cancel'")).toBeUndefined();
+    expect(await service.store.request("agent", "forged-cancel")).toBeUndefined();
   });
   it("allows layering, shorts, and multiple orders without research, decisions or attached protection", async () => {
     await enabled();
@@ -214,9 +222,7 @@ describe("persisted order admission boundary", () => {
     for (const report of [blocked, small, raised]) expect(Check(HostPreflightSchema, report)).toBe(true);
     expect(authorityReads).toBe(0);
     expect(sends).toBe(0);
-    for (const table of ["hv_order_requests", "hv_order_actions", "hv_order_items", "hv_order_events", "hv_exchange_nonces"]) {
-      expect(await f.db.get(`SELECT count(*) AS total FROM ${table}`)).toEqual({ total: 0 });
-    }
+    expect(await f.db.documents(async (tx) => (await tx.doc(OrderIndex)).requests.length)).toBe(0);
   });
   it("uses the same gross batch, position, pending and protection accounting in preflight", async () => {
     const a = await authority();
@@ -273,12 +279,12 @@ describe("persisted order admission boundary", () => {
     expect(await service.store.request("agent", input.request_id)).toBeUndefined();
     await enabled({ maxOrderNotional: "1000" });
     const result = await service.submit("owner", "agent", input, undefined, a.handle);
-    const auditBefore = await f.db.all("SELECT * FROM hv_order_events WHERE source='host_validation' ORDER BY id");
+    const auditBefore = await auditEvents("host_validation");
     expect(auditBefore.length).toBeGreaterThan(0);
     expect(JSON.stringify(auditBefore)).toContain(before.planFingerprint!);
     await enabled({ tradingEnabled: false, maxOrderNotional: "1" });
     expect(await service.submit("owner", "agent", input, undefined, a.handle)).toEqual(result);
-    expect(await f.db.all("SELECT * FROM hv_order_events WHERE source='host_validation' ORDER BY id")).toEqual(auditBefore);
+    expect(await auditEvents("host_validation")).toEqual(auditBefore);
     expect(sends).toBe(1);
   });
   it("rejects a policy change during delayed valuation and at the submission-intent boundary", async () => {
@@ -294,7 +300,7 @@ describe("persisted order admission boundary", () => {
       return begin(...args);
     });
     await expect(service.submit("owner", "agent", { request_id: "changed-before-intent", orders: [protectedOrder] }, undefined, a.handle)).rejects.toMatchObject({ phase: "host_pre_send", report: { status: "unknown", checks: expect.arrayContaining([expect.objectContaining({ code: "policy_changed_before_send" })]) } });
-    expect(await f.db.get("SELECT count(*) AS total FROM hv_order_events WHERE source='submission_intent'")).toEqual({ total: 0 });
+    expect({ total: (await auditEvents("submission_intent")).length }).toEqual({ total: 0 });
     expect(sends).toBe(0);
   });
   it("distinguishes unlimited, missing, malformed and failed policy reads during preflight", async () => {
@@ -303,29 +309,25 @@ describe("persisted order admission boundary", () => {
     const unlimited = await service.preflight("owner", "agent", { orders: [protectedOrder] }, a.handle);
     expect(unlimited.status).toBe("pass");
     expect(unlimited.hostRisk.maxOrderNotional).toMatchObject({ status: "unlimited", value: null });
-    await f.db.run("DELETE FROM hv_risk_settings WHERE agent_id='agent'");
+    await f.db.documents(async (tx) => { (await tx.doc(RiskSettingsDocument, "agent", null)).value = null; });
     const missing = await service.preflight("owner", "agent", { orders: [protectedOrder] }, a.handle);
     expect(missing.status).toBe("blocked");
     expect(missing.hostRisk.tradingEnabled.value).toBe(false);
     expect(missing.hostRisk.maxOrderNotional).toMatchObject({ status: "unknown", value: null });
     await enabled();
-    await f.db.run("UPDATE hv_risk_settings SET max_order_notional='' WHERE agent_id='agent'");
+    await f.db.documents(async (tx) => { (await tx.doc(RiskSettingsDocument, "agent", null)).value!.maxOrderNotional = ""; });
     const malformed = await service.preflight("owner", "agent", { orders: [protectedOrder] }, a.handle);
     expect(malformed.status).toBe("unknown");
     expect(malformed.hostRisk.status).toBe("malformed");
     expect(malformed.policyRevision).toBeNull();
-    const originalGet = f.db.get.bind(f.db);
-    vi.spyOn(f.db, "get").mockImplementation(async (sql, ...params) => {
-      if (sql.includes("hv_risk_settings")) throw new Error("Fixture settings read failed");
-      return originalGet(sql, ...params);
-    });
+    vi.spyOn(RiskSettingsService.prototype, "observe").mockImplementation((agentId) => observeHostRisk(agentId, async () => { throw new Error("Fixture settings read failed"); }));
     const failed = await service.preflight("owner", "agent", { orders: [protectedOrder] }, a.handle);
     expect(failed.status).toBe("unknown");
     expect(failed.hostRisk.status).toBe("read_failed");
     expect(sends).toBe(0);
   });
   it("supports read-only planning without submit permission and blocks oversized protected drafts", async () => {
-    const analyst = (await applicationDatabase(f.db).select().from(hvSubagents).where(eq(hvSubagents.id, "analyst")).get())!;
+    const analyst = (await f.db.documents(async (tx) => (await readSubagentDefinitions(tx, "agent")).find((r) => r.id === "analyst")))!;
     const a = await authority(analyst, 1);
     btcMid = "76096";
     await enabled({ maxOrderNotional: "500" });
@@ -344,7 +346,7 @@ describe("persisted order admission boundary", () => {
     const preflight = await service.preflight("owner", "agent", { orders: [protectedOrder] }, a.handle);
     expect(preflight.status).toBe("unknown");
     expect(preflight.checks).toContainEqual(expect.objectContaining({ code: "submission_outcome_unknown", status: "unknown" }));
-    expect(await f.db.get("SELECT count(*) AS total FROM hv_order_requests")).toEqual({ total: 1 });
+    expect(await f.db.documents(async (tx) => ({ total: (await tx.doc(OrderIndex)).requests.length }))).toEqual({ total: 1 });
     now += 900001;
     expect((await service.submit("owner", "agent", input, undefined, a.handle)).uncertain).toBe(true);
     await expect(service.submit("owner", "agent", { ...input, request_id: "blind-retry" }, undefined, a.handle)).rejects.toThrow("unknown outcome");

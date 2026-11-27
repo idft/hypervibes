@@ -3,7 +3,6 @@ import { configure, defineDocFamily, defineExtension, defineTask, defineTool, se
 import type { ExecutionContextService } from "./execution-context.js";
 import type { MemoryActor } from "../memory/operations.js";
 import type { SubagentRow, SubagentRun } from "../db/subagent-schema.js";
-import { normalizeDelegationTools } from "./subagent-input.js";
 import { RunListInputSchema, RunReadInputSchema, RunListResultSchema, RunReadResultSchema } from "./run-inspection.js";
 import { jsonResult } from "../research/tool-response.js";
 import { assignmentTimeGuidanceExtension } from "./time-guidance.js";
@@ -52,7 +51,7 @@ export function createSubagentExtension(service: ExecutionService, agentId: stri
           await runtime.commit(() => ({ status: "running", checkpoint: { phase: "report" } }), context); return;
         }
         const savedContext = await execution.runContext(agentId, run);
-        const selectedTools = normalizeDelegationTools(run.config.tools);
+        const selectedTools = run.config.tools;
         const previousContext = run.config.persistent && run.config.conversationId !== null ? await runtime.context(run.config.conversationId as ConversationId, context) : null;
         // Durable's positional system entries preserve old sections in history.
         // Public context edits strip ONLY prior assignment instructions from

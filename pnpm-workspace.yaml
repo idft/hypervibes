@@ -2,6 +2,10 @@
 overrides:
   browserslist>baseline-browser-mapping: 2.11.28
   browserslist>node-releases: 2.0.58
+  # The document adapter does not use Better Auth's optional SQL peers.
+  better-auth>drizzle-kit: "-"
+  better-auth>drizzle-orm: "-"
+  "@better-auth/drizzle-adapter>drizzle-orm": "-"
 
 allowBuilds:
   esbuild: true
@@ -13,14 +17,12 @@ allowBuilds:
 
 minimumReleaseAgeExclude:
   - "@better-auth/core@1.7.10"
-  - "@better-auth/drizzle-adapter@1.7.10"
   - "@better-auth/kysely-adapter@1.7.10"
   - "@better-auth/memory-adapter@1.7.10"
   - "@better-auth/mongo-adapter@1.7.10"
   - "@better-auth/prisma-adapter@1.7.10"
   - "@better-auth/telemetry@1.7.10"
   - better-auth@1.7.10
-  - auth@1.7.10
   - "@earendil-works/chord@1.3.0 || 1.5.0"
   - "@earendil-works/pi-ai@1.3.0 || 1.5.0"
   - "@earendil-works/pi-codemode@1.3.0 || 1.5.0"

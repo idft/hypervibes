@@ -1,3 +1,9 @@
+import { copyDocumentValue } from "../db/document-value.js";
+import { memoryDocuments } from "../memory/documents.js";
+import { insightDocuments } from "../memory/insight-service.js";
+import { OrderIndex } from "../hyperliquid/orders/order-store.js";
+import { readWorkerRequests } from "./subagent-documents.js";
+import { seedUsers } from "./document-test-fixtures.js";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -7,7 +13,6 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
-import { hvUsers } from "../db/auth-schema.js";
 import { newDrawing, type ChartCapture, type ChartLayout } from "../charts/contracts.js";
 
 describe("root chart conversations", () => {
@@ -20,7 +25,7 @@ describe("root chart conversations", () => {
     runtime = await createRuntime(testConfig({ APP_SQLITE_PATH: join(directory, "test.sqlite") }), {
       models, model: { provider: faux.provider.id, modelId: "vision" }, accountFeedFactory: () => ({ close: async () => {} }), journalFeedFactory: () => ({ close: async () => {} }), journalHistoryFetcher: async () => [],
     });
-    await runtime.db.insert(hvUsers).values({ id: "owner", name: "Owner", email: "owner@example.test" }).run(); runtime.start();
+    await seedUsers(runtime.database, [{ id: "owner", name: "Owner", email: "owner@example.test" }]); runtime.start();
     agentId = (await runtime.agents.create("owner", "Chart Agent", randomUUID(), `0x${"a".repeat(40)}`)).id;
     layout = await runtime.agents.charts.create(agentId, randomUUID(), { name: "BTC study", coin: "BTC", interval: "1h" });
   });
@@ -42,8 +47,8 @@ describe("root chart conversations", () => {
     expect(chat.supportsImages).toBe(true);
     await runtime.agents.send("owner", agentId, "Explain this", id, input);
     expect(faux.state.callCount).toBe(1);
-    expect(await runtime.database.all("SELECT * FROM hv_memories")).toEqual([]);
-    expect(await runtime.database.all("SELECT * FROM hv_worker_requests")).toEqual([]);
+    expect(await runtime.database.documents(async (tx) => copyDocumentValue((await tx.doc(memoryDocuments, agentId, null)).publications))).toEqual([]);
+    expect(await runtime.database.documents(async (tx) => readWorkerRequests(tx, agentId))).toEqual([]);
     await expect(runtime.agents.send("owner", agentId, "Changed message", id, input)).rejects.toThrow("different content");
     await expect(runtime.agents.send("someone-else", agentId, "Explain", randomUUID(), input)).rejects.toThrow("not found");
   });
@@ -98,8 +103,8 @@ describe("root chart conversations", () => {
     expect(updated.document.drawings).toEqual([drawing]); expect(updated.document.notes).toContain("not a trade"); expect(updated.revision).toBe(1);
     const undone = await runtime.agents.charts.undo(agentId, layout.id, 1, "undo-agent");
     expect(undone.document.drawings).toEqual([]); expect(undone.document.notes).toBe("");
-    expect(await runtime.database.all("SELECT * FROM hv_memories")).toEqual([]);
-    expect(await runtime.database.all("SELECT * FROM hv_order_requests")).toEqual([]);
-    expect(await runtime.database.all("SELECT * FROM hv_insight_sets")).toEqual([]);
+    expect(await runtime.database.documents(async (tx) => copyDocumentValue((await tx.doc(memoryDocuments, agentId, null)).publications))).toEqual([]);
+    expect(await runtime.database.documents(async (tx) => (await tx.doc(OrderIndex)).requests.filter((row) => row.agentId === agentId))).toEqual([]);
+    expect(await runtime.database.documents(async (tx) => copyDocumentValue((await tx.doc(insightDocuments, JSON.stringify([agentId, "agent", null]), null)).revisions))).toEqual([]);
   });
 });

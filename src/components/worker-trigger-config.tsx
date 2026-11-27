@@ -1,5 +1,4 @@
 import { useRef, useState } from "react";
-import { normalizeDelegationTools } from "../agents/subagent-input.js";
 import { defaultWorkerTriggers, type WorkerTriggers } from "../agents/worker-triggers.js";
 import { ConfigDialog, configButton } from "./config-dialog.js";
 
@@ -33,7 +32,7 @@ function TriggerDialog({ value, workers, onCancel, onApply }: { value: WorkerTri
       {draft.inboxEnabled && <>
         {sources("researchSources", "Research published")}
         {sources("workerDelegates", "Allow research delegation from")}
-        {workers.filter((worker) => draft.workerDelegates.includes(worker.id) && worker.tools !== undefined && !normalizeDelegationTools(worker.tools).includes("delegate_subagent")).map((worker) => <p key={worker.id} role="status" className="text-xs text-amber-200">{worker.name} cannot delegate: enable delegate_subagent in its Tools.</p>)}
+        {workers.filter((worker) => draft.workerDelegates.includes(worker.id) && worker.tools !== undefined && !worker.tools.includes("delegate_subagent")).map((worker) => <p key={worker.id} role="status" className="text-xs text-amber-200">{worker.name} cannot delegate: enable delegate_subagent in its Tools.</p>)}
         <label className="flex cursor-pointer items-center gap-3 text-sm"><input type="checkbox" checked={draft.fills} onChange={(event) => setDraft((current) => ({ ...current, fills: event.target.checked }))} className="cursor-pointer" />Order fills — partial or complete</label>
         <label className="flex cursor-pointer items-center gap-3 text-sm"><input type="checkbox" checked={draft.orderChanges} onChange={(event) => setDraft((current) => ({ ...current, orderChanges: event.target.checked }))} className="cursor-pointer" />Order status changes — canceled, rejected, expired</label>
       </>}

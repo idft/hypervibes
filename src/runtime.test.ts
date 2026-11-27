@@ -1,5 +1,4 @@
-import { sql } from "drizzle-orm";
-import { sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { defineDocFamily } from "@earendil-works/pi-durable";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +6,8 @@ import { spawnSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { testConfig } from "./test-config.js";
 import { createRuntime, type AppRuntime } from "./runtime.js";
+
+const TestRecord = defineDocFamily({ kind: "hv.test.runtime-record", version: 1, scope: "session", family: true, initial: () => ({ name: "" }), checkpointWhen: () => true });
 
 describe("embedded application runtime", () => {
   let directory: string;
@@ -21,30 +22,31 @@ describe("embedded application runtime", () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
-  it("initializes app tables, not unused Agent harnesses, with FULL durability", async () => {
+  it("initializes an available application document store", async () => {
     expect(runtime.status()).toEqual({ database: "connected", agentExecution: "available" });
-    const tables = await runtime.database.all<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name");
-    expect(tables.map((table) => table.name)).toEqual([
-      "hv_agents", "hv_artifact_links", "hv_artifact_receipts", "hv_artifacts", "hv_auth_accounts", "hv_auth_verifications", "hv_chart_layouts", "hv_chart_operations", "hv_chart_snapshots", "hv_exchange_nonces", "hv_gateways", "hv_hyperliquid_settings", "hv_indicator_operations", "hv_indicator_versions", "hv_indicators", "hv_insight_revision_memories", "hv_insight_revisions", "hv_insight_sets", "hv_installation", "hv_journal_accounts", "hv_journal_entries", "hv_journal_notes", "hv_journal_sync", "hv_memories", "hv_memory_artifacts", "hv_memory_counters", "hv_memory_links", "hv_memory_operations", "hv_notification_operations", "hv_notification_settings", "hv_notifications", "hv_order_actions", "hv_order_events", "hv_order_items", "hv_order_request_provenance", "hv_order_requests", "hv_provider_connections", "hv_risk_settings", "hv_schema_migrations", "hv_sessions", "hv_subagent_run_contexts", "hv_subagent_runs", "hv_subagents", "hv_users", "hv_wallet_addresses", "hv_worker_requests", "hv_worker_subscriptions", "sqlite_sequence",
-    ]);
-    expect((await runtime.database.get<{ synchronous: number }>("PRAGMA synchronous"))?.synchronous).toBe(2);
+    expect(runtime.db).toBe(runtime.database);
+    await expect(runtime.database.documents(async () => "ready")).resolves.toBe("ready");
   });
 
-  it("supports typed async Drizzle queries and reserved transaction rollback", async () => {
-    const records = sqliteTable("test_records", { id: text("id").primaryKey(), name: text("name").notNull() });
-    await runtime.db.run(sql`CREATE TABLE test_records (id TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT`);
-    await runtime.db.insert(records).values({ id: "one", name: "Agent" }).run();
-    expect(await runtime.db.select().from(records).all()).toEqual([{ id: "one", name: "Agent" }]);
-    await expect(runtime.database.appTransaction(async (transaction) => {
-      await transaction.insert(records).values({ id: "two", name: "Rolled back" }).run();
+  it("commits typed documents and rolls back failed commits", async () => {
+    await runtime.database.documents(async (tx) => {
+      (await tx.doc(TestRecord, "one", null)).name = "Agent";
+      (await tx.doc(TestRecord, "two", null)).name = "Other Agent";
+    });
+    expect(await runtime.database.documents(async (tx) => (await tx.doc(TestRecord, "two", null)).name)).toBe("Other Agent");
+    await expect(runtime.database.documents(async (tx) => {
+      (await tx.doc(TestRecord, "one", null)).name = "Rolled back";
       throw new Error("rollback fixture");
     })).rejects.toThrow("rollback fixture");
-    expect(await runtime.db.select().from(records).all()).toHaveLength(1);
+    expect(await runtime.database.documents(async (tx) => (await tx.doc(TestRecord, "one", null)).name)).toBe("Agent");
+    await runtime.close();
+    runtime = await createRuntime(config());
+    expect(await runtime.database.documents(async (tx) => (await tx.doc(TestRecord, "one", null)).name)).toBe("Agent");
   });
 
   it("closes idempotently and refuses queries after close", async () => {
     await Promise.all([runtime.close(), runtime.close()]);
-    await expect(runtime.database.get("SELECT 1")).rejects.toThrow("closed");
+    await expect(runtime.database.documents(async () => undefined)).rejects.toThrow("closed");
     expect(() => runtime.status()).toThrow();
   });
 

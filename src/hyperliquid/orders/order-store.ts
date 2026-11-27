@@ -1,159 +1,180 @@
-import { and, asc, desc, eq, inArray, or } from "drizzle-orm";
+import { copyDocumentValue } from "../../db/document-value.js";
+import { defineDoc, defineDocFamily, type Tx } from "@earendil-works/pi-durable";
 import { randomUUID } from "node:crypto";
 import { assertAgentExecutable } from "../../agents/agent-enablement.js";
-import { hvExchangeNonces, hvOrderActions, hvOrderEvents, hvOrderItems, hvOrderRequests } from "../../db/order-schema.js";
-import { applicationDatabase, type SharedDatabase } from "../../db/shared-database.js";
+import type { OrderRequest, OrderAction, OrderItem, OrderEvent } from "../../db/order-schema.js";
+import type { OrderRequestProvenance } from "../../db/order-provenance-schema.js";
+import type { SharedDatabase } from "../../db/shared-database.js";
 import { HyperliquidError } from "../errors.js";
 import type { OrderView } from "./order-contracts.js";
 import { HostPolicyError, type HostPreflight } from "./order-preflight.js";
 import { observeHostRisk } from "./risk-settings.js";
+import { RiskSettingsDocument } from "../../db/risk-schema.js";
 import type { NotificationService } from "../../notifications/notification-service.js";
 import type { ExchangeClient } from "@nktkas/hyperliquid";
-
+import { canonical } from "../../canonical.js";
+import { assertActiveActor, type MemoryActor } from "../../memory/operations.js";
+export { canonical } from "../../canonical.js";
 export type WireOrder = Parameters<ExchangeClient["order"]>[0]["orders"][number];
 export type PreparedPayload =
   | { kind: "submit"; orders: WireOrder[]; grouping: "na" | "normalTpsl"; builder?: { b: `0x${string}`; f: number } }
   | { kind: "cancel"; cancels: { a: number; o: number }[] };
 export type PreparedAction = { payload: PreparedPayload; items: OrderView[] };
-export type RequestRow = typeof hvOrderRequests.$inferSelect;
-export type ActionRow = typeof hvOrderActions.$inferSelect;
-export type ItemRow = typeof hvOrderItems.$inferSelect;
-
-import { canonical } from "../../canonical.js";
-import { hvOrderRequestProvenance } from "../../db/order-provenance-schema.js";
-import { assertActiveActor, type MemoryActor } from "../../memory/operations.js";
-export { canonical } from "../../canonical.js";
-export function active(view: OrderView): boolean {
-  return view.commandStatus === "unknown" || ["open", "waitingForFill", "waitingForTrigger", "triggered"].includes(view.orderStatus);
+export type RequestRow = OrderRequest;
+export type ActionRow = OrderAction;
+export type ItemRow = OrderItem;
+export type OrderRecord = { request: OrderRequest | null; actions: OrderAction[]; items: OrderItem[]; events: OrderEvent[]; provenance: OrderRequestProvenance | null };
+export const OrderIndex = defineDoc<{ requests: OrderRequest[]; actionRequests: Record<string, string>; itemRequests: Record<string, string>; cloids: Record<string, string>; accountRequests: Record<string, string[]>; uncertain: Record<string, string[]>; activeRequests: string[] }>({
+  kind: "hv.orders.index", version: 1, scope: "session", initial: () => ({ requests: [], actionRequests: {}, itemRequests: {}, cloids: {}, accountRequests: {}, uncertain: {}, activeRequests: [] }), checkpointWhen: () => true,
+});
+export const OrderDocument = defineDocFamily<OrderRecord, null>({
+  kind: "hv.orders.request", version: 1, family: true, scope: "session", initial: () => ({ request: null, actions: [], items: [], events: [], provenance: null }), checkpointWhen: () => true,
+});
+export const requestDocument = (tx: Tx, id: string) => tx.doc(OrderDocument, id, null);
+export async function orderDocuments(tx: Tx, account?: string) { const index = await tx.doc(OrderIndex); const ids = account === undefined ? index.requests.map((r) => r.id) : index.accountRequests[account] ?? []; return Promise.all(ids.map((id) => requestDocument(tx, id))); }
+function event(doc: OrderRecord, itemId: string, source: string, data: unknown) {
+  doc.events.push({ id: (doc.events.at(-1)?.id ?? 0) + 1, itemId, source, time: Date.now(), data: JSON.stringify(data) });
 }
+export function active(view: OrderView): boolean { return view.commandStatus === "unknown" || ["open", "waitingForFill", "waitingForTrigger", "triggered"].includes(view.orderStatus); }
 export class OrderStore {
   notifications?: Pick<NotificationService, "orderOutcomeTx" | "changed">;
-  private readonly db;
-  constructor(private readonly database: SharedDatabase) { this.db = applicationDatabase(database); }
-  request(agentId: string, key: string) { return this.db.select().from(hvOrderRequests).where(and(eq(hvOrderRequests.agentId, agentId), eq(hvOrderRequests.requestKey, key))).get(); }
-  actions(id: string) { return this.db.select().from(hvOrderActions).where(eq(hvOrderActions.requestId, id)).orderBy(asc(hvOrderActions.ordinal)).all(); }
-  items(actionId: string) { return this.db.select().from(hvOrderItems).where(eq(hvOrderItems.actionId, actionId)).orderBy(asc(hvOrderItems.ordinal)).all(); }
-  async allItems(requestId: string) { return (await Promise.all((await this.actions(requestId)).map((action) => this.items(action.id)))).flat(); }
+  constructor(private readonly database: SharedDatabase) {}
+  private documents<T>(change: (tx: Tx) => Promise<T>) { return this.database.documents(async (tx) => copyDocumentValue(await change(tx))); }
+  request(agentId: string, key: string) { return this.documents(async (tx) => (await tx.doc(OrderIndex)).requests.find((r) => r.agentId === agentId && r.requestKey === key)); }
+  actions(id: string) { return this.documents(async (tx) => [...(await requestDocument(tx, id)).actions].sort((a,b) => a.ordinal-b.ordinal)); }
+  items(actionId: string) { return this.documents(async (tx) => {
+    const id = (await tx.doc(OrderIndex)).actionRequests[actionId];
+    return id ? (await requestDocument(tx, id)).items.filter((i) => i.actionId === actionId).sort((a,b) => a.ordinal-b.ordinal) : [];
+  }); }
+  allItems(requestId: string) { return this.documents(async (tx) => [...(await requestDocument(tx, requestId)).items]); }
   async prepare(agentId: string, account: string, key: string, kind: string, input: unknown, actions: PreparedAction[], origin?: MemoryActor, validation?: HostPreflight) {
-    return this.database.appTransaction(async (db, tx) => {
-      const existing = await db.select().from(hvOrderRequests).where(and(eq(hvOrderRequests.agentId, agentId), eq(hvOrderRequests.requestKey, key))).get();
-      if (existing) {
-        this.matches(existing, account, kind, input);
-        return existing;
-      }
+    return this.documents(async (tx) => {
+      const index = await tx.doc(OrderIndex);
+      const existing = index.requests.find((r) => r.agentId === agentId && r.requestKey === key);
+      if (existing) { this.matches(existing, account, kind, input); return existing; }
       const now = Date.now();
       const row: RequestRow = { id: randomUUID(), agentId, account, requestKey: key, kind, input: canonical(input), createdAt: now };
-      await db.insert(hvOrderRequests).values(row).run();
+      const doc = await requestDocument(tx, row.id); doc.request = row; index.requests.push(row); index.accountRequests[account] ??= []; index.accountRequests[account].push(row.id);
       if (origin) {
         if (origin.agentId !== agentId || !origin.subagentId || origin.conversationId === null || origin.toolTaskId === null) throw new HyperliquidError("Invalid execution provenance", 403);
         await assertActiveActor(tx, origin);
-        await db.insert(hvOrderRequestProvenance).values({ requestId: row.id, agentId, producerSubagentId: origin.subagentId, sourceRunId: origin.runId, conversationId: origin.conversationId, toolTaskId: origin.toolTaskId }).run();
+        doc.provenance = { requestId: row.id, agentId, producerSubagentId: origin.subagentId, sourceRunId: origin.runId, conversationId: origin.conversationId, toolTaskId: origin.toolTaskId };
       }
       for (const [ordinal, action] of actions.entries()) {
-        const actionId = randomUUID();
-        await db.insert(hvOrderActions).values({ id: actionId, requestId: row.id, ordinal, payload: JSON.stringify(action.payload), state: "prepared", expiresAt: now + 60_000, updatedAt: now }).run();
-        for (const [index, view] of action.items.entries()) {
-          await db.insert(hvOrderItems).values({ id: view.id, actionId, ordinal: index, symbol: view.symbol, cloid: view.cloid, oid: view.exchangeOid, active: 0, view: JSON.stringify(view), updatedAt: now }).run();
-          await db.insert(hvOrderEvents).values({ itemId: view.id, source: "intent", time: now, data: JSON.stringify(view) }).run();
-          if (kind === "submit" && validation) await db.insert(hvOrderEvents).values({ itemId: view.id, source: "host_validation", time: now, data: JSON.stringify(validation) }).run();
+        const actionId = randomUUID(); index.actionRequests[actionId] = row.id;
+        doc.actions.push({ id: actionId, requestId: row.id, ordinal, payload: JSON.stringify(action.payload), state: "prepared", nonce: null, expiresAt: now + 60_000, updatedAt: now });
+        for (const [i, view] of action.items.entries()) {
+          if (index.itemRequests[view.id]) throw new HyperliquidError("Duplicate order item identity", 409);
+          if (view.cloid && index.cloids[view.cloid]) throw new HyperliquidError("Duplicate order CLOID", 409);
+          index.itemRequests[view.id] = row.id; if (view.cloid) index.cloids[view.cloid] = view.id;
+          doc.items.push({ id: view.id, actionId, ordinal: i, symbol: view.symbol, cloid: view.cloid, oid: view.exchangeOid, active: 0, view: JSON.stringify(view), updatedAt: now });
+          event(doc, view.id, "intent", view);
+          if (kind === "submit" && validation) event(doc, view.id, "host_validation", validation);
         }
       }
       return row;
     });
   }
-  /** Audit only a real submit action that can still send; completed replays add no events. */
   async validation(actionId: string, report: HostPreflight) {
-    await this.database.appTransaction(async (db) => {
-      const action = await db.select({ state: hvOrderActions.state, kind: hvOrderRequests.kind }).from(hvOrderActions)
-        .innerJoin(hvOrderRequests, eq(hvOrderRequests.id, hvOrderActions.requestId)).where(eq(hvOrderActions.id, actionId)).get();
-      if (!action || action.kind !== "submit" || action.state !== "prepared") return;
-      const now = Date.now();
-      for (const item of await db.select({ id: hvOrderItems.id }).from(hvOrderItems).where(eq(hvOrderItems.actionId, actionId)).all()) {
-        await db.insert(hvOrderEvents).values({ itemId: item.id, source: "host_validation", time: now, data: JSON.stringify(report) }).run();
-      }
+    await this.documents(async (tx) => {
+      const id = (await tx.doc(OrderIndex)).actionRequests[actionId]; if (!id) return;
+      const doc = await requestDocument(tx, id);
+      if (doc.request?.kind !== "submit" || doc.actions.find((a) => a.id === actionId)?.state !== "prepared") return;
+      for (const item of doc.items.filter((i) => i.actionId === actionId)) event(doc, item.id, "host_validation", report);
     });
   }
   matches(row: RequestRow, account: string, kind: string, input: unknown) {
     if (row.account !== account || row.kind !== kind || row.input !== canonical(input)) throw new HyperliquidError("This request_id was already used with different arguments or an account assignment.", 409);
   }
   async begin(action: ActionRow, modelAgentId?: string, validation?: HostPreflight): Promise<boolean> {
-    return this.database.appTransaction(async (db, tx) => {
+    return this.documents(async (tx) => {
       if (modelAgentId) await assertAgentExecutable(tx, modelAgentId);
-      if (modelAgentId && validation?.orders.some((order) => !order.reduceOnly)) {
-        const current = await observeHostRisk(modelAgentId, () => tx.get("SELECT trading_enabled,allowed_instruments,max_order_notional,max_total_notional,updated_at FROM hv_risk_settings WHERE agent_id=?", modelAgentId));
-        if (!current.policyRevision || current.policyRevision !== validation.policyRevision) {
-          throw new HostPolicyError({
-            ...validation, status: "unknown", observedAt: Date.now(),
-            checks: [...validation.checks, { code: "policy_changed_before_send", status: "unknown", orderIndexes: validation.orders.filter((order) => !order.reduceOnly).map((order) => order.orderIndex), message: `Host risk policy changed before submission intent. Latest revision: ${current.policyRevision ?? "unavailable"}. Revalidate this request before sending.` }],
-          });
-        }
+      if (modelAgentId && validation?.orders.some((o) => !o.reduceOnly)) {
+        const current = await observeHostRisk(modelAgentId, async () => (await tx.doc(RiskSettingsDocument, modelAgentId, null)).value ?? undefined);
+        if (!current.policyRevision || current.policyRevision !== validation.policyRevision) throw new HostPolicyError({ ...validation, status: "unknown", observedAt: Date.now(), checks: [...validation.checks, { code: "policy_changed_before_send", status: "unknown", orderIndexes: validation.orders.filter((o) => !o.reduceOnly).map((o) => o.orderIndex), message: `Host risk policy changed before submission intent. Latest revision: ${current.policyRevision ?? "unavailable"}. Revalidate this request before sending.` }] });
       }
-      const now = Date.now();
-      const rows = await db.update(hvOrderActions).set({ state: "submitting", updatedAt: now })
-        .where(and(eq(hvOrderActions.id, action.id), eq(hvOrderActions.state, "prepared"))).returning().all();
-      if (!rows.length) return false;
-      for (const item of await db.select().from(hvOrderItems).where(eq(hvOrderItems.actionId, action.id)).all()) {
+      const doc = await requestDocument(tx, action.requestId), stored = doc.actions.find((a) => a.id === action.id);
+      if (!stored || stored.state !== "prepared") return false;
+      const now = Date.now(); stored.state = "submitting"; stored.updatedAt = now;
+      const index = await tx.doc(OrderIndex), account = doc.request!.account;
+      index.uncertain[account] ??= []; index.uncertain[account].push(action.id);
+      if (!index.activeRequests.includes(action.requestId)) index.activeRequests.push(action.requestId);
+      for (const item of doc.items.filter((i) => i.actionId === action.id)) {
         const view: OrderView = { ...JSON.parse(item.view) as OrderView, commandStatus: "unknown", orderStatus: "unknown", updatedAt: now, error: "Submission started; venue outcome not yet committed." };
-        await db.update(hvOrderItems).set({ active: 1, view: JSON.stringify(view), updatedAt: now }).where(eq(hvOrderItems.id, item.id)).run();
-        await db.insert(hvOrderEvents).values({ itemId: item.id, source: "submission_intent", time: now, data: JSON.stringify(view) }).run();
+        Object.assign(item, { active: 1, view: JSON.stringify(view), updatedAt: now }); event(doc, item.id, "submission_intent", view);
       }
       return true;
     });
   }
-  async hasUncertain(account: string) {
-    const row = await this.db.select({ id: hvOrderActions.id }).from(hvOrderActions).innerJoin(hvOrderRequests, eq(hvOrderRequests.id, hvOrderActions.requestId))
-      .where(and(eq(hvOrderRequests.account, account), or(eq(hvOrderActions.state, "unknown"), eq(hvOrderActions.state, "submitting")))).get();
-    return Boolean(row);
-  }
+  hasUncertain(account: string) { return this.documents(async (tx) => Boolean((await tx.doc(OrderIndex)).uncertain[account]?.length)); }
   async outcome(actionId: string, state: string, views: OrderView[], source: string) {
-    const agentId = await this.database.appTransaction(async (db, tx) => {
-      await db.update(hvOrderActions).set({ state, updatedAt: Date.now() }).where(eq(hvOrderActions.id, actionId)).run();
+    const agentId = await this.documents(async (tx) => {
+      const id = (await tx.doc(OrderIndex)).actionRequests[actionId]; if (!id) throw new Error("Order action not found");
+      const doc = await requestDocument(tx, id), action = doc.actions.find((a) => a.id === actionId)!;
+      action.state = state; action.updatedAt = Date.now();
+      const index = await tx.doc(OrderIndex), account = doc.request!.account;
+      index.uncertain[account] = (index.uncertain[account] ?? []).filter((id) => id !== actionId);
+      if (["unknown", "submitting"].includes(state)) index.uncertain[account].push(actionId);
       for (const view of views) {
-        const previous = await db.select().from(hvOrderItems).where(eq(hvOrderItems.id, view.id)).get();
-        if (!previous || previous.actionId !== actionId) throw new Error("Order item identity changed");
-        const old = JSON.parse(previous.view) as OrderView;
-        await db.update(hvOrderItems).set({ oid: view.exchangeOid, view: JSON.stringify(view), active: active(view) ? 1 : 0, updatedAt: view.updatedAt }).where(eq(hvOrderItems.id, view.id)).run();
-        // Polling timestamps do not produce an unbounded event log of identical states.
+        const item = doc.items.find((i) => i.id === view.id);
+        if (!item || item.actionId !== actionId) throw new Error("Order item identity changed");
+        const old = JSON.parse(item.view) as OrderView;
+        Object.assign(item, { oid: view.exchangeOid, view: JSON.stringify(view), active: active(view) ? 1 : 0, updatedAt: view.updatedAt });
         const comparable = (v: OrderView) => ({ ...v, updatedAt: 0, source: "", venueTimestamp: null });
-        if (canonical(comparable(old)) !== canonical(comparable(view))) await db.insert(hvOrderEvents).values({ itemId: view.id, source, time: Date.now(), data: JSON.stringify(view) }).run();
+        if (canonical(comparable(old)) !== canonical(comparable(view))) event(doc, view.id, source, view);
       }
+      index.activeRequests = index.activeRequests.filter((requestId) => requestId !== id);
+      if (doc.items.some((item) => item.active === 1)) index.activeRequests.push(id);
       return this.notifications?.orderOutcomeTx(tx, actionId);
     });
     if (agentId) this.notifications?.changed(agentId);
   }
-  async nonce(signer: string, actionId?: string) {
-    return this.database.appTransaction(async (db) => {
-      signer = signer.toLowerCase();
-      const previous = await db.select().from(hvExchangeNonces).where(eq(hvExchangeNonces.signer, signer)).get();
-      const nonce = Math.max(Date.now(), (previous?.nonce ?? 0) + 1);
-      await db.insert(hvExchangeNonces).values({ signer, nonce }).onConflictDoUpdate({ target: hvExchangeNonces.signer, set: { nonce } }).run();
-      if (actionId) await db.update(hvOrderActions).set({ nonce }).where(eq(hvOrderActions.id, actionId)).run();
-      return nonce;
-    });
-  }
+  nonce(signer: string, actionId?: string) { return this.documents(async (tx) => {
+    const doc = await tx.doc(ExchangeNonce, signer.toLowerCase(), null); const nonce = Math.max(Date.now(), doc.nonce + 1); doc.nonce = nonce;
+    if (actionId) { const id = (await tx.doc(OrderIndex)).actionRequests[actionId]; if (id) { const action = (await requestDocument(tx, id)).actions.find((a) => a.id === actionId); if (action) action.nonce = nonce; } }
+    return nonce;
+  }); }
   async recover() {
-    for (const action of await this.db.select().from(hvOrderActions).where(eq(hvOrderActions.state, "submitting")).all()) {
-      const views = (await this.items(action.id)).map(({ view }) => ({ ...JSON.parse(view) as OrderView, commandStatus: "unknown" as const, orderStatus: "unknown", source: "restart", updatedAt: Date.now(), error: "Process stopped during submission. Reconciliation required; do not resubmit." }));
-      await this.outcome(action.id, "unknown", views, "restart");
+    const actions = await this.documents(async (tx) => (await orderDocuments(tx)).flatMap((d) => d.actions.filter((a) => a.state === "submitting")));
+    for (const action of actions) await this.outcome(action.id, "unknown", (await this.items(action.id)).map(({view}) => ({ ...JSON.parse(view) as OrderView, commandStatus: "unknown", orderStatus: "unknown", source: "restart", updatedAt: Date.now(), error: "Process stopped during submission. Reconciliation required; do not resubmit." })), "restart");
+  }
+  pendingRequests(limit = 20) { return this.documents(async (tx) => {
+    const index = await tx.doc(OrderIndex);
+    const docs = await Promise.all(index.activeRequests.map((id) => requestDocument(tx, id)));
+    const rows = docs.flatMap((d) => d.request ? d.items.filter((i) => i.active === 1).map((i) => ({ request: d.request!, time: i.updatedAt })) : []).sort((a,b) => a.time-b.time).slice(0,limit);
+    return [...new Map(rows.map((r) => [r.request.id, r.request])).values()];
+  }); }
+  local(agentId: string, account: string) { return this.documents(async (tx) => {
+    const requests = (await tx.doc(OrderIndex)).requests.filter((r) => r.agentId === agentId && r.account === account && ["submit", "close_position"].includes(r.kind)).sort((a,b) => b.createdAt-a.createdAt).slice(0,500);
+    return (await Promise.all(requests.map((r) => requestDocument(tx,r.id)))).flatMap((d) => d.items);
+  }); }
+  find(agentId: string, account: string, id: string) { return this.documents(async (tx) => {
+    const docs = (await orderDocuments(tx)).filter((d) => d.request?.agentId === agentId && d.request.account === account).sort((a,b) => b.request!.createdAt-a.request!.createdAt);
+    for (const doc of docs) { const item = doc.items.find((i) => i.id === id || i.cloid === id || i.oid === id); if (item) return { item, request: doc.request! }; }
+    return undefined;
+  }); }
+  events(id: string) { return this.documents(async (tx) => { const requestId = (await tx.doc(OrderIndex)).itemRequests[id]; return requestId ? (await requestDocument(tx, requestId)).events.filter((e) => e.itemId === id).reverse().slice(0,100).map(({id,source,time,data}) => ({id,source,time,data})) : []; }); }
+}
+export const ExchangeNonce = defineDocFamily<{ nonce: number }, null>({ kind: "hv.orders.nonce", version: 1, family: true, scope: "session", initial: () => ({ nonce: 0 }), checkpointWhen: () => true });
+
+/** Application Agent deletion cascades order records and policy, never signer nonces. */
+export async function deleteAgentOrders(tx: Tx, agentId: string): Promise<void> {
+  const index = await tx.doc(OrderIndex);
+  const removed = index.requests.filter((r) => r.agentId === agentId);
+  for (const request of removed) {
+    const doc = await requestDocument(tx, request.id);
+    const actionIds = new Set(doc.actions.map((a) => a.id));
+    for (const action of doc.actions) delete index.actionRequests[action.id];
+    for (const item of doc.items) {
+      delete index.itemRequests[item.id];
+      if (item.cloid) delete index.cloids[item.cloid];
     }
+    index.accountRequests[request.account] = (index.accountRequests[request.account] ?? []).filter((id) => id !== request.id);
+    index.uncertain[request.account] = (index.uncertain[request.account] ?? []).filter((id) => !actionIds.has(id));
+    await tx.retireDoc(OrderDocument, request.id);
   }
-  async pendingRequests(limit = 20) {
-    const rows = await this.db.select({ request: hvOrderRequests }).from(hvOrderRequests)
-      .innerJoin(hvOrderActions, eq(hvOrderActions.requestId, hvOrderRequests.id))
-      .innerJoin(hvOrderItems, eq(hvOrderItems.actionId, hvOrderActions.id))
-      .where(eq(hvOrderItems.active, 1)).orderBy(asc(hvOrderItems.updatedAt)).limit(limit).all();
-    return [...new Map(rows.map(({ request }) => [request.id, request])).values()];
-  }
-  async local(agentId: string, account: string) {
-    // Bounded local history scan. Live open orders are queried separately.
-    const requests = await this.db.select().from(hvOrderRequests).where(and(eq(hvOrderRequests.agentId, agentId), eq(hvOrderRequests.account, account), inArray(hvOrderRequests.kind, ["submit", "close_position"]))).orderBy(desc(hvOrderRequests.createdAt)).limit(500).all();
-    return (await Promise.all(requests.map((request) => this.allItems(request.id)))).flat();
-  }
-  async find(agentId: string, account: string, id: string) {
-    const rows = await this.db.select({ item: hvOrderItems, request: hvOrderRequests }).from(hvOrderItems)
-      .innerJoin(hvOrderActions, eq(hvOrderActions.id, hvOrderItems.actionId)).innerJoin(hvOrderRequests, eq(hvOrderRequests.id, hvOrderActions.requestId))
-      .where(and(eq(hvOrderRequests.agentId, agentId), eq(hvOrderRequests.account, account), or(eq(hvOrderItems.id, id), eq(hvOrderItems.cloid, id), eq(hvOrderItems.oid, id)))).orderBy(desc(hvOrderRequests.createdAt)).get();
-    return rows;
-  }
-  events(id: string) { return this.db.select({ id: hvOrderEvents.id, source: hvOrderEvents.source, time: hvOrderEvents.time, data: hvOrderEvents.data }).from(hvOrderEvents).where(eq(hvOrderEvents.itemId, id)).orderBy(desc(hvOrderEvents.id)).limit(100).all(); }
+  const removedIds = new Set(removed.map((r) => r.id));
+  index.activeRequests = index.activeRequests.filter((id) => !removedIds.has(id));
+  index.requests = index.requests.filter((r) => r.agentId !== agentId);
+  await tx.retireDoc(RiskSettingsDocument, agentId);
 }

@@ -21,7 +21,7 @@ try {
   await writeFile(snapshot, secrets, { mode: 0o600, flag: "wx" });
 }
 assert.equal(config.host, "0.0.0.0");
-assert.equal(config.databasePath, "/var/lib/hypervibes/data/hypervibes/hypervibes.sqlite");
+assert.equal(config.databasePath, "/var/lib/hypervibes/data/hypervibes/hypervibes-documents.sqlite");
 assert.equal(defaultConfigPath(process.env), "/var/lib/hypervibes/config/hypervibes/config.json");
 for (let boot = 0; boot < 2; boot++) {
   const current = initializeConfig();
@@ -49,4 +49,4 @@ for (let boot = 0; boot < 2; boot++) {
 for (const dependency of ["tsx", "typescript"]) {
   await assert.rejects(access(`/opt/hypervibes/node_modules/${dependency}`));
 }
-console.log("Container smoke passed: non-root, 2 boots, persistent secrets, migrations, SSR, assets, no listener or network");
+console.log("Container smoke passed: non-root, 2 boots, persistent secrets, documents, SSR, assets, no listener or network");

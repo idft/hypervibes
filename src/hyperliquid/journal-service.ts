@@ -1,3 +1,6 @@
+import { copyDocumentValue } from "../db/document-value.js";
+import type { Tx } from "@earendil-works/pi-durable";
+import { flushJournalIndexes, journalAccount, journalEntry, journalNotes, journalRows, journalSync, journalSyncs, putJournalEntry } from "./journal-documents.js";
 import type { NotificationService } from "../notifications/notification-service.js";
 import { enqueueAccountEvent } from "../agents/worker-events.js";
 import { InfoClient, SubscriptionClient, WebSocketTransport, type HttpTransport } from "@nktkas/hyperliquid";
@@ -80,7 +83,6 @@ export interface JournalPage {
   sync: { stream: string; cursor: number; updated_at: number | null; error: string | null }[];
   pending: boolean; historyLimited: boolean;
 }
-interface EntryRow { id: string; kind: string; time: number; data: string; balance: string | null; noteCount: number }
 interface BalanceWatch {
   listeners: Set<(history: BalanceHistory | null) => void>;
   pending: boolean;
@@ -88,7 +90,6 @@ interface BalanceWatch {
   timer?: ReturnType<typeof setTimeout>;
   value?: BalanceHistory | null;
 }
-interface AccountRow { revision: number; projected_revision: number; history_limited: number }
 
 export function exchangeHistory(transport: HttpTransport): HistoryFetcher {
   const info = new InfoClient({ transport });
@@ -173,6 +174,10 @@ export class JournalService {
   private readonly eventTasks = new Set<Promise<void>>();
   constructor(private readonly db: SharedDatabase, private readonly fetchHistory: HistoryFetcher, private readonly log?: FastifyBaseLogger, private readonly feedFactory?: JournalFeedFactory) {}
 
+  private documents<T>(read: (tx: Tx) => Promise<T>): Promise<T> {
+    return this.db.documents(async (tx) => { const result = copyDocumentValue(await read(tx)); await flushJournalIndexes(tx); return result; });
+  }
+
   async reconcile(addresses: string[]) {
     if (this.stopped) return;
     const retiring: Promise<unknown>[] = [];
@@ -205,7 +210,7 @@ export class JournalService {
     const healthy = async (fullScan: boolean): Promise<boolean> => {
       try {
         await this.syncAccount(account, signal, Date.now(), fullScan);
-        const rows = await this.db.all<{ error: string | null }>("SELECT error FROM hv_journal_sync WHERE account=?", account);
+        const rows = await this.documents((tx) => journalSyncs(tx, account));
         return rows.length === 3 && rows.every((row) => row.error === null);
       } catch (error: unknown) {
         if (!signal.aborted) this.log?.error({ err: error, account }, "Unable to synchronize trade journal; retrying");
@@ -277,7 +282,7 @@ export class JournalService {
   }
 
   async ingestOrderUpdates(account: string, updates: OrderUpdatesEvent) {
-    await this.db.transaction(async (tx) => {
+    await this.documents(async (tx) => {
       for (const update of updates) {
         // Fills have their own deduplicated journal trigger; routine acknowledgments do not wake a model.
         if (["open", "filled", "triggered"].includes(update.status)) continue;
@@ -333,7 +338,7 @@ export class JournalService {
     if (!Number.isSafeInteger(end) || end < 0 || end > Date.now()) return { attempted: false, limitation: "Review boundary is invalid or in the future; coverage is not guaranteed" };
     account = account.toLowerCase();
     if (this.stopped) return { attempted: false, limitation: "Journal is shutting down" };
-    const rows = await this.db.all<{ cursor: number; error: string | null; updated_at: number | null }>("SELECT cursor,error,updated_at FROM hv_journal_sync WHERE account=?", account);
+    const rows = await this.documents((tx) => journalSyncs(tx, account));
     if (rows.length === 3 && rows.every((row) => row.cursor >= end && row.updated_at !== null && !row.error)) {
       await this.project(account);
       return { attempted: false, limitation: null };
@@ -363,11 +368,10 @@ export class JournalService {
   }
 
   private async synchronize(account: string, signal: AbortSignal, now: number, fullScan: boolean) {
-    await this.db.run("INSERT INTO hv_journal_accounts(account) VALUES (?) ON CONFLICT DO NOTHING", account);
+    await this.documents((tx) => journalAccount(tx, account));
     for (const stream of ["fill", "funding", "ledger"] as const) {
       if (signal.aborted) return;
-      await this.db.run("INSERT INTO hv_journal_sync(account,stream) VALUES (?,?) ON CONFLICT DO NOTHING", account, stream);
-      const state = await this.db.get<{ cursor: number; updated_at: number | null }>("SELECT cursor,updated_at FROM hv_journal_sync WHERE account=? AND stream=?", account, stream);
+      const state = await this.documents((tx) => journalSync(tx, account, stream));
       // Wide funding windows repair sparse hourly results; fills/ledger use a
       // short overlap. Startup and daily full rescans repair older corrections.
       // Per-page checkpoints survive crashes without skipping source data.
@@ -376,21 +380,20 @@ export class JournalService {
       try {
         await this.window(account, stream, start, now, signal);
         if (stream === "fill" && state?.updated_at === null) {
-          const count = await this.db.get<{ total: number }>("SELECT count(*) AS total FROM hv_journal_entries WHERE account=? AND kind='fill'", account);
+          const count = await this.documents((tx) => journalRows(tx, account, (row) => row.kind === "fill", { limit: 0 }));
           // The API exposes only the latest 10,000 fills. Conservatively flag an
           // initial import reaching that boundary; do not assert a full balance.
           if ((count?.total ?? 0) >= 10_000) {
-            const result = await this.db.get<{ account: string }>("UPDATE hv_journal_accounts SET history_limited=1 WHERE account=? AND history_limited=0 RETURNING account", account);
+            const result = await this.documents(async (tx) => { const state = await journalAccount(tx, account); if (state.history_limited) return false; state.history_limited = 1; return true; });
             if (result) this.balanceChanged(account);
           }
         }
-        const availability = state?.updated_at === null || (await this.db.get<{ error: string | null }>("SELECT error FROM hv_journal_sync WHERE account=? AND stream=?", account, stream))?.error;
-        await this.db.run("UPDATE hv_journal_sync SET updated_at=?,error=NULL WHERE account=? AND stream=?", now, account, stream);
+        const availability = await this.documents(async (tx) => { const current = await journalSync(tx, account, stream); const changed = state.updated_at === null || current.error; current.updated_at = now; current.error = null; return changed; });
         if (availability) this.balanceChanged(account);
       } catch (error) {
         if (signal.aborted) return;
         const message = error instanceof HistoryCoverageError ? error.message : "History sync failed; retrying. Previously imported data is retained.";
-        const result = await this.db.get<{ account: string }>("UPDATE hv_journal_sync SET error=? WHERE account=? AND stream=? AND error IS NOT ? RETURNING account", message, account, stream, message);
+        const result = await this.documents(async (tx) => { const current = await journalSync(tx, account, stream); const changed = current.error !== message; current.error = message; return changed; });
         if (result) this.balanceChanged(account);
       }
     }
@@ -423,27 +426,25 @@ export class JournalService {
   async ingest(account: string, stream: JournalStream, events: JournalEvent[], cursor?: number): Promise<boolean> {
     account = account.toLowerCase();
     let notifiedAgents: string[] = [];
-    const changed = await this.db.transaction(async (tx) => {
-      await tx.run("INSERT INTO hv_journal_accounts(account) VALUES (?) ON CONFLICT DO NOTHING", account);
+    const changed = await this.documents(async (tx) => {
+      const state = await journalAccount(tx, account);
       const newFills: JournalEvent[] = [];
       let changed = false;
       for (const event of events) {
         const data = JSON.stringify(event);
-        const previous = await tx.get<{ data: string }>("SELECT data FROM hv_journal_entries WHERE account=? AND id=?", account, event.id);
+        const previous = (await journalEntry(tx, account, event.id)).value;
         if (previous?.data === data) continue;
         changed = true;
-        await tx.run(`INSERT INTO hv_journal_entries(account,id,kind,time,data) VALUES (?,?,?,?,?)
-          ON CONFLICT(account,id) DO UPDATE SET data=excluded.data,time=excluded.time`, account, event.id, event.kind, event.time, data);
+        await putJournalEntry(tx, account, { id: event.id, kind: event.kind, time: event.time, data, active: true, balance: previous?.balance ?? null, noteCount: previous?.noteCount ?? 0 });
         if (!previous && event.kind === "fill") {
           newFills.push(event);
           await enqueueAccountEvent(tx, account, `fill:${event.id}`, "fill", `Exchange fill ${event.id}: ${JSON.stringify({ instrument: event.symbol, time: event.time, fill: event.fill })}. Refresh account and orders, inspect actual position size and TP/SL coverage. A fill is evidence, not a new-entry instruction.`, event.time);
         }
       }
       notifiedAgents = await this.notifications?.fillsTx(tx, account, newFills) ?? [];
-      if (changed) await tx.run("UPDATE hv_journal_accounts SET revision=revision+1 WHERE account=?", account);
+      if (changed) state.revision++;
       // Pushed events never advance cursors; only fetched windows checkpoint progress.
-      if (cursor !== undefined) await tx.run(`INSERT INTO hv_journal_sync(account,stream,cursor) VALUES (?,?,?)
-        ON CONFLICT(account,stream) DO UPDATE SET cursor=max(cursor,excluded.cursor)`, account, stream, cursor);
+      if (cursor !== undefined) { const sync = await journalSync(tx, account, stream); sync.cursor = Math.max(sync.cursor, cursor); }
       return changed;
     });
     if (changed) this.balanceChanged(account);
@@ -453,10 +454,10 @@ export class JournalService {
 
   async project(account: string) {
     account = account.toLowerCase();
-    const snapshot = await this.db.transaction(async (tx) => {
-      const state = await tx.get<AccountRow>("SELECT revision,projected_revision FROM hv_journal_accounts WHERE account=?", account);
+    const snapshot = await this.documents(async (tx) => {
+      const state = await journalAccount(tx, account);
       if (!state || state.revision === state.projected_revision) return null;
-      return { revision: state.revision, rows: await tx.all<EntryRow>("SELECT id,kind,time,data,balance FROM hv_journal_entries WHERE account=? AND kind<>'trade' ORDER BY time,id", account) };
+      return { revision: state.revision, rows: (await journalRows(tx, account, (row) => row.kind !== "trade")).rows };
     });
     if (!snapshot) return;
     const events = snapshot.rows.map((row) => JSON.parse(row.data) as JournalEvent);
@@ -466,14 +467,13 @@ export class JournalService {
       balance = balance === null || event.delta === null ? null : balance.add(amount(event.delta));
       return { id: event.id, balance: balance?.toString() ?? null };
     });
-    const committed = await this.db.transaction(async (tx) => {
-      const current = await tx.get<AccountRow>("SELECT revision,projected_revision FROM hv_journal_accounts WHERE account=?", account);
+    const committed = await this.documents(async (tx) => {
+      const current = await journalAccount(tx, account);
       if (current?.revision !== snapshot.revision || current.projected_revision === snapshot.revision) return false; // Leave durable dirty revision for retry.
-      await tx.run("UPDATE hv_journal_entries SET active=0 WHERE account=? AND kind='trade'", account);
-      for (const trade of trades) await tx.run(`INSERT INTO hv_journal_entries(account,id,kind,time,data) VALUES (?,?,'trade',?,?)
-        ON CONFLICT(account,id) DO UPDATE SET time=excluded.time,data=excluded.data,active=1`, account, trade.id, trade.lastActivityAt, JSON.stringify(trade));
-      for (const row of balances) await tx.run("UPDATE hv_journal_entries SET balance=? WHERE account=? AND id=?", row.balance, account, row.id);
-      await tx.run("UPDATE hv_journal_accounts SET projected_revision=? WHERE account=?", snapshot.revision, account);
+      for (const row of (await journalRows(tx, account, (row) => row.kind === "trade")).rows) await putJournalEntry(tx, account, { ...row, active: false });
+      for (const trade of trades) { const previous = (await journalEntry(tx, account, trade.id)).value; await putJournalEntry(tx, account, { id: trade.id, kind: "trade", time: trade.lastActivityAt, data: JSON.stringify(trade), active: true, balance: null, noteCount: previous?.noteCount ?? 0 }); }
+      for (const row of balances) { const entry = await journalEntry(tx, account, row.id); if (entry.value) entry.value.balance = row.balance; }
+      current.projected_revision = snapshot.revision;
       return true;
     });
     if (committed) this.balanceChanged(account);
@@ -486,13 +486,13 @@ export class JournalService {
   }
 
   private async readBalanceHistory(account: string, now: number): Promise<{ history: BalanceHistory | null; nextChange: number | null }> {
-    return this.db.transaction(async (tx) => {
-      const state = await tx.get<AccountRow>("SELECT revision,projected_revision,history_limited FROM hv_journal_accounts WHERE account=?", account);
-      const sync = await tx.all<{ updated_at: number | null; error: string | null }>("SELECT updated_at,error FROM hv_journal_sync WHERE account=?", account);
+    return this.documents(async (tx) => {
+      const state = await journalAccount(tx, account);
+      const sync = await journalSyncs(tx, account);
       if (!state || state.revision !== state.projected_revision || state.history_limited || sync.length !== 3 || sync.some((s) => s.updated_at === null || s.error)) return { history: null, nextChange: null };
       const start = now - 30 * 86_400_000;
-      const previous = await tx.get<{ balance: string | null }>("SELECT balance FROM hv_journal_entries WHERE account=? AND kind<>'trade' AND time<=? ORDER BY time DESC,id DESC LIMIT 1", account, start);
-      const rows = await tx.all<{ time: number; balance: string | null }>("SELECT time,balance FROM hv_journal_entries WHERE account=? AND kind<>'trade' AND time>? AND time<=? ORDER BY time,id", account, start, now);
+      const previous = (await journalRows(tx, account, (row) => row.kind !== "trade" && row.time <= start, { descending: true, limit: 1 })).rows[0];
+      const { rows } = await journalRows(tx, account, (row) => row.kind !== "trade" && row.time > start && row.time <= now);
       if (previous?.balance === null || rows.some((row) => row.balance === null)) return { history: null, nextChange: null };
       const sample = (duration: number, bucket: number): BalancePoint[] => {
         let balance = previous?.balance ?? "0";
@@ -524,14 +524,13 @@ export class JournalService {
     const empty: JournalPage = { linked: account !== null, view, page: 1, pages: 1, total: 0, trades: [], activity: [], sync: [], pending: true, historyLimited: false };
     if (!account) return { ...empty, pending: false };
     account = account.toLowerCase();
-    return this.db.transaction(async (tx) => {
-      const filter = view === "trades" ? "kind='trade' AND active=1" : "kind<>'trade'";
-      const count = await tx.get<{ total: number }>(`SELECT count(*) AS total FROM hv_journal_entries WHERE account=? AND ${filter}`, account);
-      const total = count?.total ?? 0; const pages = Math.max(1, Math.ceil(total / 25)); const page = Math.max(1, Math.min(pages, requestedPage));
-      const rows = await tx.all<EntryRow>(`SELECT e.*, (SELECT count(*) FROM hv_journal_notes n WHERE n.account=e.account AND n.target=e.id) AS noteCount
-        FROM hv_journal_entries e WHERE account=? AND ${filter} ORDER BY time DESC,id DESC LIMIT 25 OFFSET ?`, account, (page - 1) * 25);
-      const sync = await tx.all<JournalPage["sync"][number]>("SELECT stream,cursor,updated_at,error FROM hv_journal_sync WHERE account=? ORDER BY stream", account);
-      const state = await tx.get<AccountRow>("SELECT revision,projected_revision,history_limited FROM hv_journal_accounts WHERE account=?", account);
+    return this.documents(async (tx) => {
+      const filter = (row: {kind: string; active: boolean}) => view === "trades" ? row.kind === "trade" && row.active : row.kind !== "trade";
+      const count = await journalRows(tx, account!, filter, { limit: 0 });
+      const total = count.total; const pages = Math.max(1, Math.ceil(total / 25)); const page = Math.max(1, Math.min(pages, requestedPage));
+      const { rows } = await journalRows(tx, account!, filter, { descending: true, limit: 25, offset: (page - 1) * 25 });
+      const sync = (await journalSyncs(tx, account!)).sort((a, b) => a.stream.localeCompare(b.stream));
+      const state = await journalAccount(tx, account);
       const result = { ...empty, page, pages, total, sync, pending: !state || state.revision !== state.projected_revision, historyLimited: state?.history_limited === 1 };
       if (view === "trades") result.trades = rows.map((row) => ({ ...JSON.parse(row.data) as JournalTrade, noteCount: row.noteCount }));
       else result.activity = rows.map((row) => {
@@ -554,40 +553,42 @@ export class JournalService {
   async chartFills(account: string, coin: string, range: ChartFillRange): Promise<ChartFillsPage> {
     const { from, to, cursor } = chartFillRange({ ...range });
     account = account.toLowerCase();
-    return this.db.transaction(async (tx) => {
-      const rows = await tx.all<{ id: string; time: number; side: string; size: string; price: string }>(`SELECT id,time,
-        json_extract(data,'$.fill.side') AS side, json_extract(data,'$.fill.size') AS size,
-        json_extract(data,'$.fill.price') AS price FROM hv_journal_entries
-        WHERE account=? AND kind='fill' AND time>=? AND time<? AND json_extract(data,'$.symbol')=?
-          AND json_extract(data,'$.fill.side') IN ('B','A','buy','sell')
-          AND (? IS NULL OR time<? OR (time=? AND id<?))
-        ORDER BY time DESC,id DESC LIMIT 501`, account, from, to, coin, cursor?.time ?? null, cursor?.time ?? null, cursor?.time ?? null, cursor?.id ?? null);
-      const state = await tx.get<{ history_limited: number }>("SELECT history_limited FROM hv_journal_accounts WHERE account=?", account);
-      const sync = await tx.get<{ updatedAt: number | null; error: string | null }>("SELECT updated_at AS updatedAt,error FROM hv_journal_sync WHERE account=? AND stream='fill'", account);
+    return this.documents(async (tx) => {
+      const candidates = await journalRows(tx, account, (row) => row.kind === "fill" && row.symbol === coin && row.chartFill && row.time >= from && row.time < to && (!cursor || row.time < cursor.time || (row.time === cursor.time && row.id < cursor.id)), { descending: true, limit: 501 });
+      const rows = candidates.rows.flatMap((row) => {
+        const event = JSON.parse(row.data) as JournalEvent;
+        if (event.symbol !== coin || !event.fill || !["B", "A", "buy", "sell"].includes(event.fill.side)) return [];
+        return [{ id: row.id, time: row.time, side: event.fill.side, size: event.fill.size, price: event.fill.price }];
+      }).slice(0, 501);
+      const state = await journalAccount(tx, account);
+      const fillSync = await journalSync(tx, account, "fill");
+      const sync = { updatedAt: fillSync.updated_at, error: fillSync.error };
       const page = rows.slice(0, 500), last = page.at(-1);
       return {
         fills: page.map((row) => ({ ...row, side: row.side === "B" || row.side === "buy" ? "Buy" as const : "Sell" as const })),
         nextCursor: rows.length > 500 && last ? { time: last.time, id: last.id } : null,
         historyLimited: state?.history_limited === 1,
-        sync: sync ?? null,
+        sync: fillSync.updated_at === null && fillSync.cursor === 0 && fillSync.error === null ? null : sync,
       };
     });
   }
 
   async notes(account: string, target: string) {
     account = account.toLowerCase();
-    const found = await this.db.get("SELECT id FROM hv_journal_entries WHERE account=? AND id=?", account, target);
-    if (!found) throw new HyperliquidError("Journal entry not found", 404);
-    return this.db.all<JournalNote>("SELECT id,body,author_id AS authorId,created_at AS createdAt FROM hv_journal_notes WHERE account=? AND target=? ORDER BY created_at,id", account, target);
+    return this.documents(async (tx) => {
+      if (!(await journalEntry(tx, account, target)).value) throw new HyperliquidError("Journal entry not found", 404);
+      return [...(await journalNotes(tx, account, target)).rows].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+    });
   }
   async addNote(account: string, target: string, authorId: string, body: string) {
     account = account.toLowerCase();
     body = body.trim();
     if (!body || body.length > 4000) throw new HyperliquidError("Notes must contain 1–4000 characters.");
-    await this.db.transaction(async (tx) => {
-      const found = await tx.get("SELECT id FROM hv_journal_entries WHERE account=? AND id=?", account, target);
-      if (!found) throw new HyperliquidError("Journal entry not found", 404);
-      await tx.run("INSERT INTO hv_journal_notes(id,account,target,author_id,body,created_at) VALUES (?,?,?,?,?,?)", randomUUID(), account, target, authorId, body, Date.now());
+    await this.documents(async (tx) => {
+      const entry = await journalEntry(tx, account, target);
+      if (!entry.value) throw new HyperliquidError("Journal entry not found", 404);
+      (await journalNotes(tx, account, target)).rows.push({ id: randomUUID(), authorId, body, createdAt: Date.now() });
+      entry.value.noteCount++;
     });
   }
 }

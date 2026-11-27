@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { openDatabase } from "../db/database.js";
-import { migrateApplication } from "../db/migrations.js";
+import { seedIndicatorAgents } from "../indicators/test-fixture.js";
 import { SharedDatabase } from "../db/shared-database.js";
 import { IndicatorService, projectIndicatorResult } from "./indicator-service.js";
 import { IndicatorRuntime } from "./runtime.js";
@@ -20,9 +20,8 @@ const request = { indicatorId: "builtin:ema", coin: "BTC", interval: "1h", start
 const source = '//@version=6\nindicator("Agent test")\nperiod = input.int(3, "Period", minval=2)\nplot(ta.sma(close, period), "Average")';
 beforeAll(async () => {
   directory = mkdtempSync(join(tmpdir(), "hv-indicator-service-"));
-  const connection = openDatabase(join(directory, "test.sqlite")); migrateApplication(connection); database = new SharedDatabase(connection);
-  await database.run("INSERT INTO hv_users(id,name,email) VALUES ('owner','Owner','owner@example.test')");
-  for (const id of ["a", "b"]) await database.run("INSERT INTO hv_agents(id,user_id,name,creation_request_id,created_at,updated_at) VALUES (?,'owner',?,?,0,0)", id, id, id);
+  const connection = openDatabase(join(directory, "test.sqlite")); database = new SharedDatabase(connection);
+  await seedIndicatorAgents(database);
   service = new IndicatorService(database, market, runtime);
   await service.initialize();
 }, 60_000);

@@ -1,22 +1,27 @@
 import { randomUUID } from "node:crypto";
-import type { SqliteExecutor } from "@earendil-works/pi-durable/storage/sqlite";
+import type { Tx } from "@earendil-works/pi-durable";
+import { getAgent, listAgents } from "../db/agent-schema.js";
+import { getWorkerRequestByEvent, putWorkerRequest, readSubagentDefinitions, readWorkerSubscriptions } from "./subagent-documents.js";
 import type { WorkerRequestPayload } from "./worker-triggers.js";
 
-/** Called inside the source transaction: no nested shared-queue access or Pi private-table access. */
-export async function enqueueWorkerEvent(tx: SqliteExecutor, agentId: string, eventKey: string, payload: WorkerRequestPayload, occurredAt = Date.now()) {
-  // Activation belongs to the subscription, not the worker's last unrelated edit.
-  const targets = await tx.all<{ id: string }>(`SELECT s.id FROM hv_subagents s
-    JOIN hv_worker_subscriptions subscription ON subscription.subagent_id=s.id
-    WHERE s.agent_id=? AND s.kind='worker' AND s.enabled=1 AND s.archived=0
-      AND EXISTS (SELECT 1 FROM hv_agents a WHERE a.id=s.agent_id AND a.enabled=1 AND a.state='ready')
-      AND subscription.event_type=? AND subscription.source_id=? AND subscription.activated_at<=?`,
-  agentId, payload.reason, payload.reason === "research" ? payload.callerSubagentId ?? "" : "", occurredAt);
-  for (const target of targets) {
-    await tx.run("INSERT INTO hv_worker_requests(id,agent_id,subagent_id,event_key,payload,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT(agent_id,subagent_id,event_key) DO NOTHING", randomUUID(), agentId, target.id, eventKey, JSON.stringify(payload), Date.now());
+/** Uses the source application transaction, never an agent harness transaction. */
+export async function enqueueWorkerEvent(tx: Tx, agentId: string, eventKey: string, payload: WorkerRequestPayload, occurredAt = Date.now()) {
+  const agent = await getAgent(tx, agentId);
+  if (!agent?.enabled || agent.state !== "ready") return;
+  const definitions = await readSubagentDefinitions(tx, agentId);
+  const subscriptions = await readWorkerSubscriptions(tx, agentId);
+  const sourceId = payload.reason === "research" ? payload.callerSubagentId ?? "" : "";
+  for (const target of definitions) {
+    if (target.kind !== "worker" || !target.enabled || target.archived) continue;
+    if (!subscriptions.some((item) => item.subagentId === target.id && item.eventType === payload.reason && item.sourceId === sourceId && item.activatedAt <= occurredAt)) continue;
+    if (await getWorkerRequestByEvent(tx, agentId, target.id, eventKey)) continue;
+    await putWorkerRequest(tx, { id: randomUUID(), agentId, subagentId: target.id, eventKey, payload, createdAt: Date.now(), runId: null, discardedReason: null });
   }
 }
 
-export async function enqueueAccountEvent(tx: SqliteExecutor, account: string, key: string, reason: "fill" | "order_status", task: string, occurredAt: number) {
-  const agents = await tx.all<{ id: string }>("SELECT id FROM hv_agents WHERE trading_account_address=? AND state NOT IN ('stopping','stopped')", account.toLowerCase());
-  for (const agent of agents) await enqueueWorkerEvent(tx, agent.id, key, { intent: "account_event", reason, task, callerSubagentId: null, callerRunId: null, researchRefs: [] }, occurredAt);
+export async function enqueueAccountEvent(tx: Tx, account: string, key: string, reason: "fill" | "order_status", task: string, occurredAt: number) {
+  for (const agent of await listAgents(tx)) {
+    if (agent.tradingAccountAddress !== account.toLowerCase() || agent.state === "stopping" || agent.state === "stopped") continue;
+    await enqueueWorkerEvent(tx, agent.id, key, { intent: "account_event", reason, task, callerSubagentId: null, callerRunId: null, researchRefs: [] }, occurredAt);
+  }
 }

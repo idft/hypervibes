@@ -1,3 +1,5 @@
+import { copyDocumentValue } from "../../db/document-value.js";
+import { OrderStore, orderDocuments } from "./order-store.js";
 import type { Context } from "@earendil-works/chord";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { InfoClient } from "@nktkas/hyperliquid";
@@ -46,7 +48,7 @@ export class TradeAdmissionService {
   async validate(agentId: string, info: InfoClient, account: string, signal: AbortSignal, actions: PreparedAction[], handle?: OrderExecutionHandle): Promise<HostPreflight> {
     const { actor, tools } = this.authority(agentId, handle);
     if (!tools.includes("submit_orders")) throw new HyperliquidError("Order mutation permission not selected", 403);
-    await this.db.transaction((tx) => assertActiveActor(tx, actor));
+    await this.db.documents((tx) => assertActiveActor(tx, actor));
     const report = await this.preflight(agentId, info, account, signal, actions, handle);
     if (report.status !== "pass") throw new HostPolicyError(report);
     if (report.orders.some((order) => !order.reduceOnly)) {
@@ -140,7 +142,7 @@ export class TradeAdmissionService {
 
     // Preserve the existing unknown-outcome entry gate independently of total caps.
     try {
-      const uncertain = await read("local unresolved exchange requests", () => this.db.get<{ id: string }>(`SELECT a.id FROM hv_order_actions a JOIN hv_order_requests r ON r.id=a.request_id WHERE r.account=? AND a.state IN ('submitting','unknown') LIMIT 1`, account));
+      const uncertain = await read("local unresolved exchange requests", () => new OrderStore(this.db).hasUncertain(account));
       if (uncertain) check("submission_outcome_unknown", "unknown", "An earlier command has an unknown outcome on this account. Reconcile it before adding exposure; do not retry with a new request_id.", indexes);
     } catch { check("pending_outcomes_unknown", "unknown", "Local unknown-outcome coverage is unavailable.", indexes); }
 
@@ -149,12 +151,14 @@ export class TradeAdmissionService {
         const [state, live, local] = await Promise.all([
           read("Hyperliquid clearinghouseState main DEX", () => info.clearinghouseState({ user: account as `0x${string}`, dex: "" }, signal)),
           read("Hyperliquid frontendOpenOrders main DEX", () => info.frontendOpenOrders({ user: account as `0x${string}`, dex: "" }, signal)),
-          read("local pending/unknown entries and recent fills", () => this.db.all<{ view: string }>(`SELECT i.view FROM hv_order_items i
-            JOIN hv_order_actions a ON a.id=i.action_id JOIN hv_order_requests r ON r.id=a.request_id
-            WHERE r.agent_id=? AND r.account=? AND i.id NOT IN (SELECT value FROM json_each(?)) AND r.kind='submit'
-            AND json_extract(i.view,'$.reduceOnly')=0 AND
-            (a.state IN ('prepared','submitting','unknown') OR i.active=1 OR
-              (json_extract(i.view,'$.orderStatus')='filled' AND i.updated_at>?)) LIMIT 1001`, agentId, account, JSON.stringify(actions.flatMap((action) => action.items.map((item) => item.id))), Date.now() - 30000)),
+          read("local pending/unknown entries and recent fills", () => this.db.documents(async (tx) => {
+            const excluded = new Set(actions.flatMap((action) => action.items.map((item) => item.id)));
+            return copyDocumentValue((await orderDocuments(tx, account)).filter((d) => d.request?.agentId === agentId && d.request.account === account && d.request.kind === "submit").flatMap((d) => d.items.filter((i) => {
+              if (excluded.has(i.id)) return false;
+              const view = JSON.parse(i.view) as OrderView;
+              return !view.reduceOnly && (d.actions.some((a) => a.id === i.actionId && ["prepared", "submitting", "unknown"].includes(a.state)) || i.active === 1 || view.orderStatus === "filled" && i.updatedAt > Date.now() - 30000);
+            })).slice(0,1001));
+          })),
         ]);
         if (!Array.isArray(state.assetPositions) || !Array.isArray(live)) throw new Error("Current exposure data unavailable");
         if (local.length > 1000) {

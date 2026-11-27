@@ -2,17 +2,15 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { Harness } from "@earendil-works/pi-durable";
-import { eq } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { hvAgents } from "../db/agent-schema.js";
-import { hvUsers } from "../db/auth-schema.js";
+import { updateAgent } from "../db/agent-schema.js";
+import { seedUsers } from "./document-test-fixtures.js";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
-import { harnessPrefix } from "./agent-input.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -39,12 +37,12 @@ describe("agent deletion", () => {
     directory = mkdtempSync(join(tmpdir(), "hv-agent-deletion-"));
     faux = fauxProvider(); models = createModels(); models.setProvider(faux.provider);
     runtime = await createRuntime(config(), options());
-    await runtime.db.insert(hvUsers).values([{ id: "owner", name: "Owner", email: "owner@example.test" }, { id: "other", name: "Other", email: "other@example.test" }]).run();
+    await seedUsers(runtime.database, [{ id: "owner", name: "Owner", email: "owner@example.test" }, { id: "other", name: "Other", email: "other@example.test" }]);
     runtime.start();
   });
   afterEach(async () => { vi.restoreAllMocks(); await runtime.close(); rmSync(directory, { recursive: true, force: true }); });
 
-  it("stops live execution and feeds, preserves Pi storage and other agents, and permits immediate account reuse", async () => {
+  it("stops live execution and feeds, preserves other agents, and permits immediate account reuse", async () => {
     const agent = await create(), other = await create(otherAccount);
     faux.setResponses([async (_context, options) => {
       await new Promise<void>((resolve) => { options?.signal?.addEventListener("abort", () => resolve(), { once: true }); });
@@ -60,8 +58,6 @@ describe("agent deletion", () => {
     expect(journalClosed).toHaveBeenCalledWith(account);
     expect(accountClosed).not.toHaveBeenCalledWith(otherAccount);
     expect((await runtime.agents.list("owner")).map((row) => row.id)).toEqual([other.id]);
-    const tables = await runtime.database.all<{ name: string }>("SELECT name FROM sqlite_schema WHERE type='table'");
-    expect(tables.some((table) => table.name.startsWith(harnessPrefix(agent.id)))).toBe(true);
     await expect(runtime.agents.send("owner", agent.id, "No", randomUUID())).rejects.toMatchObject({ status: 404 });
     const replacement = await create();
     expect(replacement.id).not.toBe(agent.id);
@@ -72,7 +68,7 @@ describe("agent deletion", () => {
     const opened = vi.spyOn(Harness, "open");
     runtime = await createRuntime(config(), options());
     expect(opened).toHaveBeenCalledTimes(2);
-    expect(await runtime.database.all("PRAGMA foreign_key_check")).toEqual([]);
+    expect((await runtime.agents.list("owner")).map((row) => row.id).sort()).toEqual([other.id, replacement.id].sort());
   });
 
   it("checks ownership before stopping anything", async () => {
@@ -115,7 +111,7 @@ describe("agent deletion", () => {
 
   it.each(["stopping", "stopped"] as const)("finishes persisted %s deletion at startup without opening its harness or feeds", async (state) => {
     const agent = await create();
-    await runtime.db.update(hvAgents).set({ state }).where(eq(hvAgents.id, agent.id)).run();
+    await runtime.database.documents((tx) => updateAgent(tx, agent.id, { state }));
     await runtime.close();
     accountOpened.mockClear(); journalOpened.mockClear();
     const opened = vi.spyOn(Harness, "open");

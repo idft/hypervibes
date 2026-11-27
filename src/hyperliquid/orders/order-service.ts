@@ -1,3 +1,6 @@
+import { copyDocumentValue } from "../../db/document-value.js";
+import { getAgent } from "../../db/agent-schema.js";
+import { orderDocuments } from "./order-store.js";
 import { ApiRequestError, ExchangeClient, InfoClient, type HttpTransport } from "@nktkas/hyperliquid";
 import type { Context } from "@earendil-works/chord";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
@@ -138,7 +141,7 @@ export class OrderService {
         for (const request of await this.store.pendingRequests()) {
           if (this.stopping) break;
           if (this.stoppedAgents.has(request.agentId)) continue;
-          const agent = await this.database.get<{ state: string }>("SELECT state FROM hv_agents WHERE id=?", request.agentId);
+          const agent = await this.database.documents((tx) => getAgent(tx, request.agentId));
           if (!agent || agent.state === "stopping" || agent.state === "stopped" || this.stoppedAgents.has(request.agentId)) continue;
           await this.trackAgent(request.agentId, () => this.lock(request.id, () => this.reconcile(request, this.signal())));
         }
@@ -230,8 +233,8 @@ export class OrderService {
     return this.trackAgent(agentId, () => this.lock(agentId, async () => {
       const account = await this.account(userId, agentId);
       instrument(await instruments(this.info, this.signal()), symbol);
-      const unresolved = await this.database.get<{ request_key: string }>(`SELECT r.request_key FROM hv_order_requests r JOIN hv_order_actions a ON a.request_id=r.id WHERE r.account=? AND r.kind='close_position' AND json_extract(r.input,'$.symbol')=? AND a.state IN ('submitting','unknown') AND r.request_key!=? LIMIT 1`, account, symbol, `${key}-close`);
-      if (unresolved) throw new HyperliquidError(`An earlier position close has an unknown outcome. Reconcile request ${unresolved.request_key} before issuing another close.`, 409);
+      const unresolved = await this.database.documents(async (tx) => copyDocumentValue((await orderDocuments(tx, account)).find((d) => d.request?.account === account && d.request.kind === "close_position" && JSON.parse(d.request.input).symbol === symbol && d.request.requestKey !== `${key}-close` && d.actions.some((a) => ["submitting", "unknown"].includes(a.state)))));
+      if (unresolved) throw new HyperliquidError(`An earlier position close has an unknown outcome. Reconcile request ${unresolved.request!.requestKey} before issuing another close.`, 409);
       const cancel = await this.mutate(userId, agentId, `${key}-cancel`, "cancel_all", { symbol }, undefined, async (authority, signal) => {
         const orders = (await this.info.frontendOpenOrders({ user: authority.account as `0x${string}`, dex: "" }, signal)).filter((order) => order.coin === symbol);
         if (orders.length > 100) throw new HyperliquidError("More than 100 orders in this market; review manually", 409);

@@ -1,3 +1,6 @@
+import { memoryDocuments } from "../memory/documents.js";
+import { orderDocuments } from "../hyperliquid/orders/order-store.js";
+import { seedUsers } from "./document-test-fixtures.js";
 import { RiskSettingsService } from "../hyperliquid/orders/risk-settings.js";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -34,7 +37,7 @@ describe("review evidence and automatic learning cycle", () => {
       throw new Error(`Unexpected simulated exchange call: ${body.type}`);
     }));
     runtime = await createRuntime(config(), options());
-    await runtime.database.run("INSERT INTO hv_users(id,name,email) VALUES ('owner','Owner','owner@example.test')");
+    await seedUsers(runtime.database);
     agentId = (await runtime.agents.create("owner", "Desk", randomUUID(), account)).id;
     runtime.start(); await runtime.agents.subagents.tick();
   });
@@ -107,7 +110,10 @@ describe("review evidence and automatic learning cycle", () => {
     expect(analysis.tools).toContainEqual(expect.objectContaining({ name: "↳ publish_research", status: "ok" }));
     expect(analysis.tools?.some((tool) => tool.status === "error")).toBe(false);
     expect(analysis.publications).toMatchObject([{ ref: "m1", kind: "research" }]);
-    expect(await runtime.database.get("SELECT evidence_as_of,valid_until,source_run_id FROM hv_memories WHERE agent_id=? AND number=1", agentId)).toEqual({ evidence_as_of: end, valid_until: end + (explicitExpiry ? 6 * 60 * 60 * 1000 : 2 * width), source_run_id: analysis.run.id });
+    expect(await runtime.database.documents(async (tx) => {
+      const row = (await tx.doc(memoryDocuments, agentId, null)).publications.find((item) => item.number === 1)!;
+      return { evidence_as_of: row.evidence_as_of, valid_until: row.valid_until, source_run_id: row.source_run_id };
+    })).toEqual({ evidence_as_of: end, valid_until: end + (explicitExpiry ? 6 * 60 * 60 * 1000 : 2 * width), source_run_id: analysis.run.id });
   });
   it("traces partial execution after restart, lets the Review model publish/curate, and injects revisions into the next run", async () => {
     const analyst = await worker(settings({ name: "Analyst", tools: ["publish_research"] }));
@@ -125,7 +131,11 @@ describe("review evidence and automatic learning cycle", () => {
     const trade = await run(trader.id);
     expect(trade.tools?.filter((tool) => tool.status === "error")).toEqual([]);
     expect(sends).toBe(1);
-    const item = await runtime.database.get<{ cloid: `0x${string}` }>("SELECT i.cloid FROM hv_order_items i JOIN hv_order_actions a ON a.id=i.action_id JOIN hv_order_requests r ON r.id=a.request_id WHERE r.agent_id=? AND r.request_key='partial-entry' AND i.ordinal=0", agentId);
+    const item = await runtime.database.documents(async (tx) => {
+      const doc = (await orderDocuments(tx)).find((row) => row.request?.agentId === agentId && row.request.requestKey === "partial-entry");
+      const row = doc?.items.find((entry) => entry.ordinal === 0);
+      return row ? { cloid: row.cloid as `0x${string}` } : undefined;
+    });
     history = [fillEvent({ coin: "BTC", hash: "0xtest", tid: 1, oid: 123, cloid: item!.cloid, time: trade.run.createdAt, side: "B", sz: "0.0005", px: "100000", startPosition: "0", fee: "0.01", feeToken: "USDC", closedPnl: "0", dir: "Open Long", crossed: false, twapId: null })];
     await runtime.close(); runtime = await createRuntime(config(), options()); runtime.start(); await runtime.agents.subagents.tick();
     const draft = templateDraft("basic-review", { provider: "faux", modelId: "faux-1", thinkingLevel: "" });

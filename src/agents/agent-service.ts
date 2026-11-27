@@ -1,22 +1,22 @@
-import { cancelTaskScope } from "./cancel-task-scope.js";
 import { createConfigurationExtension } from "./configuration-extension.js";
 import { createDocumentationExtension } from "../documentation/durable-extension.js";
-import { gatewayStatus, getGateway, type GatewayStatus } from "../gateway/gateway-store.js";
-import type { NotificationService } from "../notifications/notification-service.js";
+import { deleteAgentGateways, gatewayStatus, getGateway, type GatewayStatus } from "../gateway/gateway-store.js";
+import { deleteAgentNotifications, type NotificationService } from "../notifications/notification-service.js";
+import { deleteAgentCharts } from "../db/chart-schema.js";
+import { deleteAgentIndicators } from "../db/indicator-schema.js";
 import { createNotificationExtension } from "../notifications/durable-extension.js";
 import type { OrderService } from "../hyperliquid/orders/order-service.js";
 import { createHyperliquidExtension } from "../hyperliquid/durable-extension.js";
 import type { HyperliquidService } from "../hyperliquid/service.js";
-import { BACKGROUND_CONTEXT as context, withAbortSignal } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { JsonRepresentation } from "@earendil-works/chord";
 import { getSupportedThinkingLevels, type Models } from "@earendil-works/pi-ai/models";
 import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
-import { createRegistry, defineDoc, Harness, InboxDoc, LiveDoc, UsageDoc, type EntryId, type Submission, type TaskId, type UsageState, type UserInput, type InputEntry } from "@earendil-works/pi-durable";
+import { createRegistry, Harness, InboxDoc, LiveDoc, UsageDoc, type EntryId, type Submission, type TaskId, type UsageState, type UserInput, type InputEntry } from "@earendil-works/pi-durable";
 import type { Conversation, ConversationView, EntryRecord, InboxState, LiveState, ModelRef } from "@earendil-works/pi-durable";
-import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
-import { and, desc, eq, inArray } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
-import { hvAgents, type AgentRow } from "../db/agent-schema.js";
+import { getAgent, listAgents, updateAgent, insertAgent, deleteAgent, type AgentRow } from "../db/agent-schema.js";
+import { deleteAgentOrders, orderDocuments } from "../hyperliquid/orders/order-store.js";
 import type { ApplicationDatabase, SharedDatabase } from "../db/shared-database.js";
 import type { FastifyBaseLogger } from "fastify";
 import { toolActivity, type ToolActivity } from "../research/tool-activity.js";
@@ -27,11 +27,16 @@ import { createIndicatorExtension } from "../indicators/durable-extension.js";
 import { createResearchResponder } from "../research/tool-response.js";
 
 import { agentExecutable, assertAgentExecutable } from "./agent-enablement.js";
-import { AgentError, agentId, agentName, chatMessage, harnessPrefix, requestId } from "./agent-input.js";
+import { AgentError, agentId, agentName, chatMessage, requestId } from "./agent-input.js";
 import { SubagentService } from "./subagent-service.js";
 import { insertDefaultSubagents } from "./default-subagents.js";
-import { hvSubagents } from "../db/subagent-schema.js";
+import { putSubagentDefinition, readSubagentDefinitions, readSubagentRuns, deleteSubagentDocuments } from "./subagent-documents.js";
+import { deleteExecutionContexts } from "../db/execution-schema.js";
+import { deleteMemoryDocuments } from "../memory/documents.js";
+import { deleteInsightDocuments } from "../memory/insight-service.js";
+import { deleteArtifactDocuments } from "../research/artifacts.js";
 import { defaultMainInstructions, mainToolNames } from "./subagent-input.js";
+import { defaultWorkerTriggers } from "./worker-triggers.js";
 import { assignmentTimeGuidanceExtension, timeGuidanceExtension } from "./time-guidance.js";
 import { createMemoryExtension } from "../memory/durable-extension.js";
 import { ExecutionContextService } from "./execution-context.js";
@@ -42,8 +47,10 @@ import { ChartService } from "../charts/chart-service.js";
 import { createChartExtension } from "../charts/durable-extension.js";
 import { chartCapture, type ChartAttachment, type ChartLayout } from "../charts/contracts.js";
 
-// Existing scaffold roots retain their original model, never silently switch.
-const legacyModel: ModelRef = { provider: "opencode-go", modelId: "deepseek-v4.1-flash" };
+function initialModel(agent: AgentRow): ModelRef {
+  if (!agent.initialProvider || !agent.initialModelId) throw new AgentError("Agent creation model is missing", 503);
+  return { provider: agent.initialProvider, modelId: agent.initialModelId };
+}
 
 /** How long shutdown waits for in-flight agent jobs to complete before aborting the rest. */
 const SHUTDOWN_IN_FLIGHT_GRACE_MS = 300_000;
@@ -83,11 +90,6 @@ export interface AgentServiceOptions {
 }
 interface RunningAgent { harness: Harness; main: Conversation }
 
-// Public application document: cancellation must resume even after the abort mark removes parking.
-export const MainRecoveryDoc = defineDoc<{ tasks: number[] }>({
-  kind: "hv.main-recovery", version: 1, scope: "conversation", history: "latest", fork: "initial",
-  initial: () => ({ tasks: [] }), checkpointWhen: () => false,
-});
 export interface ChatEntry { id: string; role: "user" | "assistant" | "system" | "tool"; text: string; failed: boolean; tool?: ToolActivity; marker?: "reset" | "compaction"; chart?: ChartAttachment }
 /** A submitted message waiting for the running turn's boundary, not yet a transcript entry. */
 export interface ChatQueueItem { id: string; text: string; chart?: ChartAttachment }
@@ -150,7 +152,6 @@ export class AgentService {
   // Includes partially initialized harnesses whose cleanup may need a retry.
   private readonly harnesses = new Map<string, Harness>();
   private readonly opening = new Map<string, Promise<RunningAgent>>();
-  private readonly mainRecoveries = new Map<string, Promise<void>>();
   private readonly deleting = new Map<string, Promise<void>>();
   private readonly enablement = new Map<string, Promise<unknown>>();
   private readonly lifetimes = new Map<string, AbortController>();
@@ -179,7 +180,6 @@ export class AgentService {
     this.indicators = new IndicatorService(database, hyperliquid.charts, new IndicatorRuntime({}, (message) => options.logger?.warn(message)), (error) => options.logger?.error(error, "Indicator catalog listener failed"));
     this.subagents = new SubagentService(db, database, providers, {
       owned: (userId, id) => this.owned(userId, id), models: (userId) => this.models(userId), changed: (id) => this.notify(id), signal: (id) => this.signal(id),
-      recoverParkedMain: (id) => this.recoverParkedMain(id),
     }, this.execution, this.notifications, Boolean(options.models), options.logger?.child({ component: "scheduler" }));
   }
   /** Ends every agent-scoped UI subscription when deletion begins. */
@@ -208,26 +208,17 @@ export class AgentService {
   private admit(readOnly = false) { if (this.stopping || (!readOnly && this.draining)) throw new AgentError("Agent execution is shutting down", 503); }
   async list(userId: string) {
     this.admit(true);
-    return this.db.select().from(hvAgents).where(eq(hvAgents.userId, userId)).orderBy(desc(hvAgents.createdAt)).all();
+    return this.db.documents((tx) => listAgents(tx, userId));
   }
   async owned(userId: string, id: string, allowStopped = false) {
     this.admit(true);
-    const row = await this.db.select().from(hvAgents).where(and(eq(hvAgents.id, agentId(id)), eq(hvAgents.userId, userId))).get();
-    if (!row) throw new AgentError("Agent not found", 404);
+    const row = await this.db.documents((tx) => getAgent(tx, agentId(id)));
+    if (!row || row.userId !== userId) throw new AgentError("Agent not found", 404);
     if (!allowStopped) {
       this.assertRunning(row.id);
       if (row.state === "stopping" || row.state === "stopped") throw new AgentError("Agent is being deleted. Retry deletion in Settings.", 409);
     }
     return row;
-  }
-  private static uniqueAccountViolation(error: unknown): boolean {
-    let current: unknown = error;
-    for (let depth = 0; current !== null && typeof current === "object" && depth < 5; depth++) {
-      const message = (current as { message?: unknown }).message;
-      if (typeof message === "string" && message.includes("UNIQUE constraint failed") && message.includes("trading_account_address")) return true;
-      current = (current as { cause?: unknown }).cause;
-    }
-    return false;
   }
 
   async create(userId: string, name: string, creationRequestId: string, tradingAccountAddress: string, selection?: ModelRef, includeDefaultSubagents = false, thinkingLevel = "") {
@@ -237,7 +228,8 @@ export class AgentService {
     if (typeof includeDefaultSubagents !== "boolean") throw new AgentError("Invalid default sub-agent selection");
     if (typeof tradingAccountAddress !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(tradingAccountAddress)) throw new AgentError("A linked Hyperliquid trading account is required.");
     const account = tradingAccountAddress.toLowerCase();
-    const model = this.options.models ? selection ?? this.options.model ?? legacyModel : await this.providers.validate(userId, selection);
+    const model = this.options.models ? selection ?? this.options.model : await this.providers.validate(userId, selection);
+    if (!model) throw new AgentError("Select a model.");
     if (typeof thinkingLevel !== "string") throw new AgentError("Select a supported thinking level.");
     if (thinkingLevel) {
       const catalog = (await this.models(userId)).getModel(model.provider, model.modelId);
@@ -246,26 +238,32 @@ export class AgentService {
     const now = Date.now();
     let agent: AgentRow | undefined;
     try {
-      agent = await this.database.appTransaction(async (db) => {
-        const [row] = await db.insert(hvAgents).values({
+      agent = await this.database.documents(async (tx) => {
+        const candidate: AgentRow = {
           id: randomUUID(), userId, name, creationRequestId, tradingAccountAddress: account,
           initialProvider: model.provider, initialModelId: model.modelId, createdAt: now, updatedAt: now,
-        }).onConflictDoNothing({ target: [hvAgents.userId, hvAgents.creationRequestId] }).returning().all();
-        // Only the winning creation seeds defaults. Retries never backfill or
-        // recreate workers, even if the operator has since edited/archived them.
-        if (row) {
-          await db.insert(hvSubagents).values({
+          state: "provisioning", enabled: true, conversationId: null, error: null,
+        };
+        const row = await insertAgent(tx, candidate);
+        // Only the winning creation seeds defaults. Retries never backfill workers.
+        if (row.id === candidate.id) {
+          const definitions = await readSubagentDefinitions(tx, row.id);
+          const defaults = definitions.find((definition) => definition.kind === "orchestrator");
+          if (!defaults) await putSubagentDefinition(tx, {
             id: `main:${row.id}`, agentId: row.id, kind: "orchestrator", name: "Orchestrator", description: "Main conversation", instructions: defaultMainInstructions,
             provider: model.provider, modelId: model.modelId, thinkingLevel, tools: mainToolNames, createdAt: now, updatedAt: now,
-          }).run();
-          if (includeDefaultSubagents) await insertDefaultSubagents(db, row.id, creationRequestId, { ...model, thinkingLevel });
+            enabled: true, archived: false, persistent: false, conversationId: null, timeoutSeconds: 900,
+            triggers: { ...defaultWorkerTriggers }, templateOrigin: null, delegatable: true,
+            schedule: "", delaySeconds: 1, nextRunAt: null, completion: "wake",
+          });
+          if (includeDefaultSubagents) await insertDefaultSubagents(tx, row.id, creationRequestId, { ...model, thinkingLevel });
         }
-        return row ?? await db.select().from(hvAgents).where(and(eq(hvAgents.userId, userId), eq(hvAgents.creationRequestId, creationRequestId))).get();
+        return row;
       });
     } catch (error) {
       // The unique trading-account index is the one domain conflict the caller
       // can resolve; every other failure must surface as a retryable error.
-      if (AgentService.uniqueAccountViolation(error)) {
+      if (error instanceof Error && error.message === "Trading account already assigned") {
         throw new AgentError("That trading account is already assigned to another agent.", 409);
       }
       throw error;
@@ -294,7 +292,7 @@ export class AgentService {
   private async initialize(agent: AgentRow): Promise<RunningAgent> {
     let harness: Harness | undefined;
     try {
-      await this.db.update(hvAgents).set({ state: "provisioning", error: null, updatedAt: Date.now() }).where(and(eq(hvAgents.id, agent.id), inArray(hvAgents.state, ["provisioning", "ready", "failed"]))).run();
+      await this.database.documents(async (tx) => { const row = await getAgent(tx, agent.id); if (row && ["provisioning", "ready", "failed"].includes(row.state)) await updateAgent(tx, agent.id, { state: "provisioning", error: null, updatedAt: Date.now() }); });
       this.notify(agent.id);
       const registry = createRegistry();
       registry.install(timeGuidanceExtension);
@@ -311,7 +309,7 @@ export class AgentService {
       registry.install(execution.extension);
       const orchestratorInsights = createOrchestratorInsightsExtension(agent.id, this.execution);
       registry.install(orchestratorInsights);
-      const storage = await SqliteStorage.open(this.database.borrow(), { prefix: harnessPrefix(agent.id) });
+      const storage = await this.database.agentStorage(agent.id);
       try {
         harness = await Harness.open(storage, {
           models: await this.models(agent.userId), registry,
@@ -323,7 +321,7 @@ export class AgentService {
       // root() is idempotent inside this Agent's store, including a crash before
       // the application records its ID. No cross-store transaction is required.
       const main = await harness.root(context, { agent: {
-        model: agent.initialProvider && agent.initialModelId ? { provider: agent.initialProvider, modelId: agent.initialModelId } : this.options.model ?? legacyModel,
+        model: initialModel(agent),
       } });
       if (agent.conversationId !== null && agent.conversationId !== main.id) throw new Error("Agent root identity changed");
       // Seed once from the existing root; later startups preserve editable settings.
@@ -331,7 +329,7 @@ export class AgentService {
       await this.subagents.bind(agent, harness, main, hyperliquid, execution, capabilities, orchestratorInsights);
       this.admit();
       this.assertRunning(agent.id);
-      await this.db.update(hvAgents).set({ state: "ready", conversationId: main.id, error: null, updatedAt: Date.now() }).where(and(eq(hvAgents.id, agent.id), inArray(hvAgents.state, ["provisioning", "ready", "failed"]))).run();
+      await this.database.documents(async (tx) => { const row = await getAgent(tx, agent.id); if (row && ["provisioning", "ready", "failed"].includes(row.state)) await updateAgent(tx, agent.id, { state: "ready", conversationId: main.id, error: null, updatedAt: Date.now() }); });
       const current = { harness, main };
       this.running.set(agent.id, current);
       this.notify(agent.id);
@@ -341,13 +339,12 @@ export class AgentService {
         this.subagents.unbind(agent.id);
         this.execution.unbind(agent.id);
         if (end.kind === "failed" && !this.stopping && !this.signal(agent.id).aborted) {
-          await this.db.update(hvAgents).set({ state: "failed", error: "Agent execution stopped. Retry initialization.", updatedAt: Date.now() }).where(eq(hvAgents.id, agent.id)).run();
+          await this.database.documents((tx) => updateAgent(tx, agent.id, { state: "failed", error: "Agent execution stopped. Retry initialization.", updatedAt: Date.now() }));
           this.notify(agent.id);
         }
       }).catch(() => { /* A shared-storage failure is also reported by runtime health. */ });
       if (!await agentExecutable(this.database, agent.id)) await this.disableWork(agent.id, current);
       else if (this.scheduling && await this.configured(agent, current) && !this.signal(agent.id).aborted) {
-        await this.recoverParkedMain(agent.id);
         harness.resume();
       }
       return current;
@@ -357,7 +354,7 @@ export class AgentService {
       await harness?.close(context);
       this.harnesses.delete(agent.id);
       if (!this.stopping && !this.signal(agent.id).aborted) {
-        await this.db.update(hvAgents).set({ state: "failed", error: "Unable to initialize Agent. Retry initialization.", updatedAt: Date.now() }).where(eq(hvAgents.id, agent.id)).run();
+        await this.database.documents((tx) => updateAgent(tx, agent.id, { state: "failed", error: "Unable to initialize Agent. Retry initialization.", updatedAt: Date.now() }));
         this.notify(agent.id);
       }
       throw error;
@@ -371,12 +368,11 @@ export class AgentService {
     this.resuming = Promise.all([this.resuming, this.resumeConfigured()]).then(() => {}).catch(() => { /* Storage health reports failures; admission also checks configuration. */ });
   }
   private async resumeConfigured() {
-    const agents = await this.db.select().from(hvAgents).all();
+    const agents = await this.database.documents((tx) => listAgents(tx));
     for (const agent of agents) {
       if (this.stopping || this.draining) return;
       const current = this.running.get(agent.id);
       if (current && await agentExecutable(this.database, agent.id) && await this.configured(agent, current) && !this.stopping && !this.draining && !this.signal(agent.id).aborted) {
-        await this.recoverParkedMain(agent.id);
         current.harness.resume();
       }
     }
@@ -384,7 +380,7 @@ export class AgentService {
   async recover() {
     await this.research.initialize();
     await this.indicators.initialize();
-    const agents = await this.db.select().from(hvAgents).all();
+    const agents = await this.database.documents((tx) => listAgents(tx));
     for (const agent of agents) {
       try {
         if (agent.state === "stopping" || agent.state === "stopped") await this.delete(agent.userId, agent.id);
@@ -408,11 +404,11 @@ export class AgentService {
         if (agent.enabled) return agent;
         // Retry cleanup after an interrupted disable before permitting new work.
         await this.subagents.serial(id, () => this.disableWork(id, this.running.get(id)));
-        await this.db.update(hvAgents).set({ enabled: true, updatedAt: Date.now() }).where(eq(hvAgents.id, id)).run();
+        await this.database.documents((tx) => updateAgent(tx, id, { enabled: true, updatedAt: Date.now() }));
         const current = this.running.get(id);
         if (current && this.scheduling && await agentExecutable(this.database, id) && await this.configured(agent, current)) current.harness.resume();
       } else {
-        await this.db.update(hvAgents).set({ enabled: false, updatedAt: Date.now() }).where(eq(hvAgents.id, id)).run();
+        await this.database.documents((tx) => updateAgent(tx, id, { enabled: false, updatedAt: Date.now() }));
         this.notify(id);
         await Promise.allSettled([this.opening.get(id)]);
         try { await this.subagents.serial(id, () => this.disableWork(id, this.running.get(id))); }
@@ -420,7 +416,7 @@ export class AgentService {
       }
       this.notify(id);
       const row = await this.owned(userId, id);
-      const uncertain = !enabled && await this.database.get(`SELECT a.id FROM hv_order_actions a JOIN hv_order_requests r ON r.id=a.request_id WHERE r.agent_id=? AND a.state IN ('submitting','unknown') LIMIT 1`, id);
+      const uncertain = !enabled && await this.database.documents(async (tx) => (await orderDocuments(tx)).some((doc) => doc.request?.agentId === id && doc.actions.some((action) => action.state === "submitting" || action.state === "unknown")));
       return { ...row, ...(uncertain ? { stopWarning: "Agent disabled, but an already-started exchange request has an unknown outcome. Existing orders and positions were not changed by the stop. Inspect the account before taking further action." } : {}) };
     });
     this.enablement.set(id, task);
@@ -449,11 +445,11 @@ export class AgentService {
     return deleting;
   }
   private async deleteOwned(agent: AgentRow) {
-    await this.db.update(hvAgents).set({ state: "stopping", error: null, updatedAt: Date.now() }).where(eq(hvAgents.id, agent.id)).run();
+    await this.database.documents((tx) => updateAgent(tx, agent.id, { state: "stopping", error: null, updatedAt: Date.now() }));
     this.notify(agent.id);
     try {
       // Stop admission first, then close the harness to abort/join its tools.
-      // Do not hold the shared SQL queue while waiting for runtime work.
+      // Do not hold the application commit while waiting for runtime work.
       const services = Promise.allSettled([this.subagents.stopAgent(agent.id), this.orders.stopAgent(agent.id), this.indicators.deleteAgent(agent.id)]);
       await Promise.allSettled([this.opening.get(agent.id)]);
       const harness = this.harnesses.get(agent.id);
@@ -464,13 +460,27 @@ export class AgentService {
       this.harnesses.delete(agent.id);
       this.subagents.unbind(agent.id);
       this.execution.unbind(agent.id);
-      await this.db.update(hvAgents).set({ state: "stopped", updatedAt: Date.now() }).where(eq(hvAgents.id, agent.id)).run();
+      await this.database.documents((tx) => updateAgent(tx, agent.id, { state: "stopped", updatedAt: Date.now() }));
       await this.hyperliquid.reconcileLinkedAccounts(true);
-      // SQLite cascades application-owned data only. Pi storage is retained.
-      await this.db.delete(hvAgents).where(eq(hvAgents.id, agent.id)).run();
+      // Explicitly retire application-owned documents. Agent execution storage is retained.
+      await this.database.documents(async (tx) => {
+        const workers = await readSubagentDefinitions(tx, agent.id);
+        const runs = await readSubagentRuns(tx, agent.id);
+        await deleteExecutionContexts(tx, agent.id, runs.map((run) => run.id));
+        await deleteInsightDocuments(tx, agent.id, workers.map((worker) => worker.id));
+        await deleteMemoryDocuments(tx, agent.id);
+        await deleteArtifactDocuments(tx, agent.id);
+        await deleteSubagentDocuments(tx, agent.id);
+        await deleteAgentGateways(tx, agent.id);
+        await deleteAgentNotifications(tx, agent.id);
+        await deleteAgentCharts(tx, agent.id);
+        await deleteAgentIndicators(tx, agent.id);
+        await deleteAgentOrders(tx, agent.id);
+        await deleteAgent(tx, agent.id);
+      });
       this.notify(agent.id);
     } catch (error) {
-      await this.db.update(hvAgents).set({ error: "Deletion incomplete. Retry deletion in Settings.", updatedAt: Date.now() }).where(eq(hvAgents.id, agent.id)).run();
+      await this.database.documents((tx) => updateAgent(tx, agent.id, { error: "Deletion incomplete. Retry deletion in Settings.", updatedAt: Date.now() }));
       this.notify(agent.id);
       throw error;
     }
@@ -498,7 +508,7 @@ export class AgentService {
   private async projectChat(agent: AgentRow, entries: readonly EntryRecord[], live?: Readonly<LiveState>, inbox?: Readonly<InboxState>, usage?: Readonly<UsageState>, stats?: { tokens: number; history: boolean }): Promise<AgentChat> {
     const current = agent.state === "stopping" || agent.state === "stopped" ? undefined : this.running.get(agent.id);
     const resolved = await current?.main.agent(context);
-    const model = resolved?.model ?? (agent.initialProvider && agent.initialModelId ? { provider: agent.initialProvider, modelId: agent.initialModelId } : this.options.model ?? legacyModel);
+    const model = resolved?.model ?? initialModel(agent);
     const configured = Boolean(this.options.models || await this.providers.configured(agent.userId, model));
     const result: AgentChat = { agent, model, configured, thinkingLevel: resolved?.thinkingLevel, busy: false, queuedMessages: [], messages: [], partial: "", usage: usageTotals(usage), history: stats?.history ?? false, compacting: false };
     const catalogModel = (await this.models(agent.userId)).getModel(model.provider, model.modelId);
@@ -597,7 +607,7 @@ export class AgentService {
     this.feeds.add(task);
     try { await task; } finally { this.feeds.delete(task); }
   }
-  /** Pushes committed snapshots; no SQL reads are needed for conversation updates. */
+  /** Pushes committed conversation snapshots. */
   async watchChat(userId: string, id: string, signal: AbortSignal, publish: (chat: AgentChat) => void): Promise<void> {
     this.admit(true);
     id = agentId(id);
@@ -683,7 +693,6 @@ export class AgentService {
       this.admit();
       const current = this.running.get(agent.id);
       if (!current) throw new AgentError("Agent is unavailable. Retry initialization.", 503);
-      await this.assertMainRecoveryClear(current);
       if (!await this.configured(agent, current)) throw new AgentError("Reconnect this Agent's provider or select an available model on the Providers page.", 409);
       const inbox = await current.harness.snapshot(InboxDoc, current.main.id, context);
       if ((inbox?.items.length ?? 0) >= 20) throw new AgentError("Agent message queue is full. Wait for a response.", 429);
@@ -703,36 +712,6 @@ export class AgentService {
       return { submissionId: submission.id };
     });
   }
-  /** A durable guard blocks new main-chat admission until cancellation finishes. */
-  private async assertMainRecoveryClear(current: RunningAgent) {
-    const pending = await current.main.commit(async (tx) => (await tx.doc(MainRecoveryDoc, current.main.id)).tasks.length > 0, context);
-    if (pending) throw new AgentError("The previous response is stopping after repeated interruptions. Try again once cleanup finishes.", 409);
-  }
-  private recoverParkedMain(id: string): Promise<void> {
-    const existing = this.mainRecoveries.get(id);
-    if (existing) return existing;
-    const work = this.stopParkedMain(id).finally(() => { this.mainRecoveries.delete(id); });
-    this.mainRecoveries.set(id, work);
-    return work;
-  }
-  /** Stop the main execution scope and queued inputs, but never independent workers. */
-  private async stopParkedMain(id: string) {
-    const current = this.running.get(id);
-    if (!current || this.stopping || this.draining || this.signal(id).aborted) return;
-    const targets = await this.subagents.execute(id, async () => {
-      if (this.running.get(id) !== current) return [];
-      // Pi Durable 1.5 settles tasks that exceed the restart limit instead of
-      // parking them. Finish only cleanup already recorded by an older version.
-      return current.main.commit(async (tx) => [...(await tx.doc(MainRecoveryDoc, current.main.id)).tasks], context);
-    });
-    if (!targets.length) return;
-    // Joins must run outside admission: a cancelled tool can itself be waiting for that lock.
-    // A non-cooperative tool must not block every other agent's scheduler indefinitely.
-    const cancellation = withAbortSignal(AbortSignal.any([this.signal(id), this.feedShutdown.signal, AbortSignal.timeout(10_000)]), context);
-    await current.main.abort(cancellation);
-    await cancelTaskScope(current.harness, targets, [], cancellation);
-    await current.main.commit(async (tx) => { (await tx.doc(MainRecoveryDoc, current.main.id)).tasks = []; }, context);
-  }
   async stop(userId: string, id: string) {
     this.admit();
     const agent = await this.owned(userId, id);
@@ -745,7 +724,6 @@ export class AgentService {
     const current = this.running.get(agent.id);
     if (!current) throw new AgentError("Agent is unavailable. Retry initialization.", 503);
     await this.subagents.execute(agent.id, async () => {
-      await this.assertMainRecoveryClear(current);
       await current.main.reset(undefined, context);
     });
   }
@@ -761,7 +739,6 @@ export class AgentService {
     const current = this.running.get(agent.id);
     if (!current) throw new AgentError("Agent is unavailable. Retry initialization.", 503);
     if (!await this.configured(agent, current)) throw new AgentError("Reconnect this Agent's provider or select an available model on the Providers page.", 409);
-    await this.assertMainRecoveryClear(current);
     const taskId = await current.main.compact(undefined, context);
     // A decline (nothing older than the kept recent window) settles almost
     // instantly and would otherwise be completely silent; a real summarization
@@ -795,7 +772,7 @@ export class AgentService {
   /** Trusted agent lookup by id for gateways; the caller must already hold authority. */
   private async ownedAgent(id: string) {
     this.admit(true);
-    const row = await this.db.select().from(hvAgents).where(eq(hvAgents.id, agentId(id))).get();
+    const row = await this.db.documents((tx) => getAgent(tx, agentId(id)));
     if (!row) throw new AgentError("Agent not found", 404);
     this.assertRunning(row.id);
     if (row.state === "stopping" || row.state === "stopped") throw new AgentError("Agent is being deleted. Retry deletion in Settings.", 409);
@@ -827,7 +804,6 @@ export class AgentService {
       if (!this.scheduling) throw new AgentError("Agent execution is not ready", 503);
       const current = this.running.get(agent.id);
       if (!current) throw new AgentError("Agent is unavailable. Retry initialization.", 503);
-      await this.assertMainRecoveryClear(current);
       message = chatMessage(message);
       submissionRequestId = requestId(submissionRequestId);
       if (!await this.configured(agent, current)) throw new AgentError("Reconnect this Agent's provider or select an available model on the Providers page.", 409);
@@ -843,7 +819,7 @@ export class AgentService {
     return this.draining = (async () => {
       await this.resuming;
       await subagents;
-      await Promise.allSettled([...this.opening.values(), ...this.enablement.values(), ...this.mainRecoveries.values()]);
+      await Promise.allSettled([...this.opening.values(), ...this.enablement.values()]);
       await this.drainInFlight(force);
     })();
   }

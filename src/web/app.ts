@@ -133,7 +133,7 @@ export async function createApp(config: AppConfig, options: AppOptions = {}) {
 
     app.get("/healthz", async () => {
       runtime.status();
-      await runtime.database.get("SELECT 1");
+      await runtime.database.documents(async () => undefined);
       return { status: "ok" };
     });
 

@@ -10,10 +10,10 @@ describe("server config", () => {
     expect(config.host).toBe("127.0.0.1");
     expect(config.port).toBe(3003);
     const expectedDefault = process.platform === "win32"
-      ? join(join(homedir(), "AppData", "Roaming"), "HyperVibes", "hypervibes.sqlite")
+      ? join(join(homedir(), "AppData", "Roaming"), "HyperVibes", "hypervibes-documents.sqlite")
       : process.platform === "darwin"
-        ? join(homedir(), "Library", "Application Support", "HyperVibes", "hypervibes.sqlite")
-        : join(join(homedir(), ".local", "share"), "hypervibes", "hypervibes.sqlite");
+        ? join(homedir(), "Library", "Application Support", "HyperVibes", "hypervibes-documents.sqlite")
+        : join(join(homedir(), ".local", "share"), "hypervibes", "hypervibes-documents.sqlite");
     expect(config.databasePath).toBe(resolve(expectedDefault));
     expect(config.staticDir).toBe(resolve("static"));
     expect(config.buildDir).toBe(resolve(".build"));
@@ -22,13 +22,13 @@ describe("server config", () => {
   });
 
   it("uses each platform's per-user directory and absolute environment overrides", () => {
-    expect(defaultDatabasePath({}, "linux", "/home/test")).toBe("/home/test/.local/share/hypervibes/hypervibes.sqlite");
-    expect(defaultDatabasePath({ XDG_DATA_HOME: "/custom/data" }, "linux", "/home/test")).toBe("/custom/data/hypervibes/hypervibes.sqlite");
-    expect(defaultDatabasePath({ XDG_DATA_HOME: "relative" }, "linux", "/home/test")).toBe("/home/test/.local/share/hypervibes/hypervibes.sqlite");
-    expect(defaultDatabasePath({}, "darwin", "/Users/test")).toBe("/Users/test/Library/Application Support/HyperVibes/hypervibes.sqlite");
-    expect(defaultDatabasePath({}, "win32", "C:\\Users\\test")).toBe("C:\\Users\\test\\AppData\\Roaming\\HyperVibes\\hypervibes.sqlite");
-    expect(defaultDatabasePath({ APPDATA: "D:\\Profile" }, "win32", "C:\\Users\\test")).toBe("D:\\Profile\\HyperVibes\\hypervibes.sqlite");
-    if (process.platform === "linux") expect(testConfig({ XDG_DATA_HOME: "/custom/data" }).databasePath).toBe("/custom/data/hypervibes/hypervibes.sqlite");
+    expect(defaultDatabasePath({}, "linux", "/home/test")).toBe("/home/test/.local/share/hypervibes/hypervibes-documents.sqlite");
+    expect(defaultDatabasePath({ XDG_DATA_HOME: "/custom/data" }, "linux", "/home/test")).toBe("/custom/data/hypervibes/hypervibes-documents.sqlite");
+    expect(defaultDatabasePath({ XDG_DATA_HOME: "relative" }, "linux", "/home/test")).toBe("/home/test/.local/share/hypervibes/hypervibes-documents.sqlite");
+    expect(defaultDatabasePath({}, "darwin", "/Users/test")).toBe("/Users/test/Library/Application Support/HyperVibes/hypervibes-documents.sqlite");
+    expect(defaultDatabasePath({}, "win32", "C:\\Users\\test")).toBe("C:\\Users\\test\\AppData\\Roaming\\HyperVibes\\hypervibes-documents.sqlite");
+    expect(defaultDatabasePath({ APPDATA: "D:\\Profile" }, "win32", "C:\\Users\\test")).toBe("D:\\Profile\\HyperVibes\\hypervibes-documents.sqlite");
+    if (process.platform === "linux") expect(testConfig({ XDG_DATA_HOME: "/custom/data" }).databasePath).toBe("/custom/data/hypervibes/hypervibes-documents.sqlite");
   });
 
   it("uses each platform's per-user cache directory", () => {

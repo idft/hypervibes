@@ -1,3 +1,4 @@
+import { seedUsers } from "./document-test-fixtures.js";
 import type { JsonValue } from "@earendil-works/chord";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -33,7 +34,7 @@ describe("Agent-scoped configuration tools", () => {
       logger: logging.log,
       models, model: { provider: "faux", modelId: "faux-1" }, accountFeedFactory: () => ({ close: async () => {} }), journalFeedFactory: () => ({ close: async () => {} }), journalHistoryFetcher: async () => [],
     });
-    await runtime.database.run("INSERT INTO hv_users(id,name,email) VALUES ('owner','Owner','owner@example.test')");
+    await seedUsers(runtime.database);
     agentId = (await runtime.agents.create("owner", "Desk", randomUUID(), `0x${"a".repeat(40)}`)).id;
     runtime.start(); await runtime.agents.subagents.tick();
   });

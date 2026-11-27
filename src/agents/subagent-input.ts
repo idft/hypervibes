@@ -15,11 +15,7 @@ export const indicatorDevelopToolNames = ["indicator_preview", "indicator_save"]
 export const indicatorToolNames = [...indicatorReadToolNames, ...indicatorDevelopToolNames] as const;
 export const workerToolNames = [...documentationToolNames, ...hyperliquidToolNames, ...researchToolNames, ...indicatorToolNames, ...memoryToolNames, "send_notification", "list_subagents", "delegate_subagent", "list_subagent_runs", "get_subagent_run", "start_background_task", "stop_background_task"] as const;
 
-/** Upgrade saved selections without enabling any previously unselected capability. */
-export function normalizeDelegationTools(tools: string[]): string[] {
-  return [...new Set(tools.flatMap((tool) => /^ta_(sma|ema|rsi|macd|bollinger|atr|adx)$/.test(tool) ? [...indicatorReadToolNames] : [tool === "list_trader_targets" ? "list_subagents" : tool === "request_trader_evaluation" ? "delegate_subagent" : tool]))];
-}
-// Startup applies explicit one-time upgrades and preserves later optional deselections.
+// Defaults apply only at creation. Reopening preserves optional deselections.
 // Management tools always stay enabled. New roots get memory reads and decisions;
 // research/reviewer writes are never implicitly enabled.
 export const mainToolNames = [...configurationToolNames, ...documentationToolNames, ...hyperliquidToolNames, "list_subagents", "delegate_subagent", "get_subagent_run", "list_subagent_runs", "list_memories", "get_memory", "get_trading_context", "record_trade_decision", ...chartToolNames, "send_notification"];

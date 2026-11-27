@@ -1,19 +1,15 @@
 import type { AuthOperationOptions, Credential, CredentialStore } from "@earendil-works/pi-ai";
 import type { ModelsStore, ModelsStoreEntry } from "@earendil-works/pi-ai";
-import { and, eq } from "drizzle-orm";
 import type { EncryptionKeySetting } from "../config.js";
-import { hvProviderConnections } from "../db/provider-schema.js";
+import { providerConnections } from "../db/provider-schema.js";
 import type { ApplicationDatabase } from "../db/shared-database.js";
 import { decryptSecret, encryptSecret } from "../hyperliquid/crypto.js";
 import { AgentError } from "../agents/agent-input.js";
 
 /** One instance per user, shared by all of that user's harnesses. */
-export class SqliteCredentials implements CredentialStore {
+export class DocumentCredentials implements CredentialStore {
   private readonly pending = new Map<string, Promise<unknown>>();
   constructor(private readonly db: ApplicationDatabase, private readonly userId: string, private readonly key: EncryptionKeySetting | undefined) {}
-  private where(providerId: string) {
-    return and(eq(hvProviderConnections.userId, this.userId), eq(hvProviderConnections.providerId, providerId));
-  }
   requireKey() {
     if (!this.key) throw new AgentError("Provider connections require AGENTS_ENCRYPTION_KEY on the server.", 503);
     return this.key;
@@ -27,11 +23,14 @@ export class SqliteCredentials implements CredentialStore {
   }
   async read(providerId: string, options?: AuthOperationOptions): Promise<Credential | undefined> {
     options?.signal?.throwIfAborted();
-    const row = await this.db.select().from(hvProviderConnections).where(this.where(providerId)).get();
+    const row = await this.db.documents(async (tx) => {
+      const row = (await tx.doc(providerConnections, this.userId, null)).connections[providerId];
+      return row ? { ...row } : undefined;
+    });
     if (!row) return undefined;
     const key = this.requireKey();
     if (row.keyId !== key.id) throw new Error("Provider encryption key is unavailable");
-    const payload = JSON.parse(decryptSecret(key, row.ciphertext)) as { userId?: unknown; providerId?: unknown; credential?: Credential };
+    const payload = JSON.parse(decryptSecret(key, Buffer.from(row.ciphertext, "base64"))) as { userId?: unknown; providerId?: unknown; credential?: Credential };
     if (payload.userId !== this.userId || payload.providerId !== providerId || payload.credential?.type !== row.authType) {
       throw new Error("Provider credential identity mismatch");
     }
@@ -39,40 +38,48 @@ export class SqliteCredentials implements CredentialStore {
   }
   async list(options?: AuthOperationOptions) {
     options?.signal?.throwIfAborted();
-    return this.db.select({ providerId: hvProviderConnections.providerId, type: hvProviderConnections.authType })
-      .from(hvProviderConnections).where(eq(hvProviderConnections.userId, this.userId)).all();
+    return this.db.documents(async (tx) => Object.values((await tx.doc(providerConnections, this.userId, null)).connections)
+      .map((row) => ({ providerId: row.providerId, type: row.authType })));
   }
   modify(providerId: string, fn: (current: Credential | undefined) => Promise<Credential | undefined>, options?: AuthOperationOptions) {
     return this.serialize(providerId, async () => {
       options?.signal?.throwIfAborted();
       const current = await this.read(providerId, options);
       // OAuth refresh may use the network here. Hold only the per-provider
-      // mutex, NEVER the shared SQLite queue/transaction across this callback.
+      // mutex, never an application document commit across this callback.
       const next = await fn(current);
       if (next === undefined) return current;
       const key = this.requireKey();
-      const values = { authType: next.type, ciphertext: Buffer.from(encryptSecret(key, JSON.stringify({ userId: this.userId, providerId, credential: next }))), keyId: key.id, updatedAt: Date.now() };
-      await this.db.insert(hvProviderConnections).values({ userId: this.userId, providerId, ...values })
-        .onConflictDoUpdate({ target: [hvProviderConnections.userId, hvProviderConnections.providerId], set: values }).run();
+      const values = { authType: next.type, ciphertext: Buffer.from(encryptSecret(key, JSON.stringify({ userId: this.userId, providerId, credential: next }))).toString("base64"), keyId: key.id, updatedAt: Date.now() };
+      await this.db.documents(async (tx) => {
+        const doc = await tx.doc(providerConnections, this.userId, null);
+        doc.connections[providerId] = { providerId, catalog: doc.connections[providerId]?.catalog ?? null, ...values };
+      });
       return next;
     });
   }
   delete(providerId: string, options?: AuthOperationOptions) {
     return this.serialize(providerId, async () => {
       options?.signal?.throwIfAborted();
-      await this.db.delete(hvProviderConnections).where(this.where(providerId)).run();
+      await this.db.documents(async (tx) => { delete (await tx.doc(providerConnections, this.userId, null)).connections[providerId]; });
     });
   }
   catalogStore(): ModelsStore {
     return {
       read: async (id) => {
-        const row = await this.db.select({ catalog: hvProviderConnections.catalog }).from(hvProviderConnections).where(this.where(id)).get();
-        return row?.catalog ? JSON.parse(row.catalog) as ModelsStoreEntry : undefined;
+        const catalog = await this.db.documents(async (tx) => (await tx.doc(providerConnections, this.userId, null)).connections[id]?.catalog);
+        return catalog ? JSON.parse(catalog) as ModelsStoreEntry : undefined;
       },
       write: async (id, entry) => {
-        await this.db.update(hvProviderConnections).set({ catalog: JSON.stringify(entry) }).where(this.where(id)).run();
+        await this.db.documents(async (tx) => {
+          const row = (await tx.doc(providerConnections, this.userId, null)).connections[id];
+          if (row) row.catalog = JSON.stringify(entry);
+        });
       },
-      delete: async (id) => { await this.db.update(hvProviderConnections).set({ catalog: null }).where(this.where(id)).run(); },
+      delete: async (id) => { await this.db.documents(async (tx) => {
+        const row = (await tx.doc(providerConnections, this.userId, null)).connections[id];
+        if (row) row.catalog = null;
+      }); },
     };
   }
   async drain() { await Promise.all(this.pending.values()); }

@@ -16,7 +16,7 @@ import assert from "node:assert/strict";
 import { readFile, readdir, realpath, stat, access } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { DatabaseSync } from "node:sqlite";
+import { createRequire } from "node:module";
 
 const root = process.argv[2];
 const progress = (message) => console.error('[fixture ' + process.argv[3] + '] ' + message);
@@ -46,7 +46,15 @@ if (previousSecrets !== undefined) assert.equal(secrets, previousSecrets);
 if (process.platform !== "win32") assert.equal((await stat(configPath)).mode & 0o777, 0o600);
 assert.equal(await realpath(first.buildDir), await realpath(join(root, ".build")));
 assert.equal(await realpath(first.staticDir), await realpath(join(root, "static")));
-let migrationCount;
+const { SharedDatabase } = await import(pathToFileURL(join(root, "dist/db/shared-database.js")));
+const { openDatabase } = await import(pathToFileURL(join(root, "dist/db/database.js")));
+const require = createRequire(join(root, "package.json"));
+const { defineDoc } = await import(pathToFileURL(require.resolve("@earendil-works/pi-durable")));
+const BootDoc = defineDoc({
+  kind: "package-test.boots", version: 1, scope: "session", history: "latest",
+  initial: () => ({ count: 0 }), checkpointWhen: () => true,
+});
+let documentCount = process.argv[3] === "fresh" ? 0 : 2;
 for (let boot = 0; boot < 2; boot++) {
   const config = initializeConfig();
   assert.equal(config.authSecret, first.authSecret);
@@ -81,18 +89,19 @@ for (let boot = 0; boot < 2; boot++) {
     await app.shutdown();
     progress('boot ' + boot + ': shutdown complete');
   }
-  // Read application-owned migration history only, after graceful shutdown.
-  const db = new DatabaseSync(config.databasePath, { readOnly: true });
+  // Exercise persisted documents through the public API after graceful shutdown.
+  const database = new SharedDatabase(openDatabase(config.databasePath));
   try {
-    const count = Number(db.prepare("SELECT count(*) AS count FROM hv_schema_migrations").get().count);
-    assert.ok(count > 0);
-    if (boot === 0) migrationCount = count;
-    else assert.equal(count, migrationCount);
-    assert.ok(db.prepare("SELECT name FROM sqlite_schema WHERE name = 'hv_agents'").get());
-  } finally { db.close(); }
+    await database.documents(async (tx) => {
+      const document = await tx.doc(BootDoc);
+      assert.equal(document.count, documentCount);
+      document.count++;
+    });
+    documentCount++;
+  } finally { await database.close(); }
   await assert.rejects(access(config.databasePath + ".lock"));
 }
-console.log(JSON.stringify({ boots: 2, migrations: migrationCount, listening: false, secretsReused: true }));
+console.log(JSON.stringify({ boots: 2, documentCount, listening: false, secretsReused: true }));
 progress('checks complete; waiting for process exit');
 }
 `;
@@ -497,7 +506,7 @@ test("real npm tarball runs with runtime dependencies outside the repository", {
         assert.doesNotMatch(path, /^package\/static\/dist\//, path);
         assert.doesNotMatch(path, /(?:\.env(?:\.|$)|\.sqlite|\.db$|\.test\.|\.map$|\.ts$|memory-review|pi\.md|config\.json$)/, path);
       }
-      assert.ok(contents.some((path) => /dist\/db\/migrations\/.+\/migration\.sql$/.test(path)));
+      assert.ok(!contents.some((path) => /(?:\/migrations\/|\.sql$|drizzle)/.test(path)), "The package must not contain application SQL resources");
       assert.ok(contents.includes("package/.build/server/server.js"));
       assert.ok(contents.includes("package/docs/index.md"));
       assert.ok(contents.includes("package/dist/documentation/durable-extension.js"));
@@ -514,7 +523,7 @@ test("real npm tarball runs with runtime dependencies outside the repository", {
     }
     await access(join(directory, ".installation-complete"));
     const root = join(installation, "node_modules/hypervibes");
-    for (const dependency of ["tsx", "typescript"]) {
+    for (const dependency of ["tsx", "typescript", "drizzle-orm", "drizzle-kit"]) {
       await assert.rejects(access(join(installation, "node_modules", dependency)));
     }
     const guardPath = join(working, "guard.mjs");

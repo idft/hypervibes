@@ -30,42 +30,39 @@ Pi Durable. See `pi.md` for design research and history; use the root
   Extend the existing event flow when a change is not covered. Do not add polling,
   `refetchInterval`, or timer-based data refreshes as a shortcut. Initial loads
   and event-triggered refetches are fine; local display timers are not polling.
-* **Auth:** better-auth with Drizzle adapter (`src/auth-options.ts`,
-  `src/db/auth-schema.ts`).
-* **Database:** single SQLite file via Node's built-in `node:sqlite`, opened by
-  `src/db/database.ts` (WAL, `synchronous = FULL`, foreign keys on). All access
-  is serialized through the `SharedDatabase` queue (`src/db/shared-database.ts`),
-  shared by the application (Drizzle over `sqlite-proxy`) and every Pi Durable
-  harness. Migrations live in `src/db/migrations/` and are applied by the owning
-  runtime at startup (`src/db/migrations.ts`) — never by drizzle-kit directly.
+* **Auth:** better-auth with the document adapter (`src/auth-document-adapter.ts`).
+* **Storage:** Pi Durable documents persist application data in one SQLite file.
+  `src/db/database.ts` opens the native Durable adapter; `SharedDatabase`
+  (`src/db/shared-database.ts`) owns the connection, application session, and
+  isolated agent storage namespaces. Domain services use `documents` transactions
+  and typed document definitions, not SQL or Drizzle.
 * **Agent execution:** Pi Durable (`@earendil-works/pi-durable`) is integrated.
-  Each application agent owns a harness using per-agent table prefixes
-  (`pi_<agentid>_…`). Application code must never read or write Pi's private
-  tables directly; use the application services (`src/agents/`, `src/harness/`)
-  and Pi's public APIs. Coding agents may inspect those tables read-only for
-  diagnostic debugging of development runs, scoped to the relevant agent/run.
-  This diagnostic exception does not permit writes or application dependencies
-  on Pi's internal schema.
+  Each application agent owns a harness. Use application services (`src/agents/`)
+  and public Durable APIs. Never read or write Pi's private storage directly,
+  including for coding-agent diagnostics. Use authenticated application reads
+  and supported run inspection instead.
 * **Domain features implemented so far:** per-user provider connections
   (`src/providers/`), agent dashboard/chat with history and compaction,
   configurable sub-agents with schedules and delegation
   (`src/db/subagent-schema.ts`), Hyperliquid account streaming and order/account
   tools (`src/hyperliquid/`), and the trade journal with account-history sync.
 
-## Development database
+## Development storage
 
-The dev database is a single SQLite file (no containers):
+The dev data file is a single SQLite file (no containers). This document-based
+version requires a fresh start: it does not migrate or import the previous SQL
+application database. Keep old data and secrets backed up; never point this
+version at the old file or delete it to make startup succeed.
 
 * **Location:** `APP_SQLITE_PATH` overrides the OS-dependent default. Consult
   `defaultDatabasePath` in `src/config.ts` for the authoritative resolution:
-  * Linux/other Unix: `$XDG_DATA_HOME/hypervibes/hypervibes.sqlite` when
+  * Linux/other Unix: `$XDG_DATA_HOME/hypervibes/hypervibes-documents.sqlite` when
     `XDG_DATA_HOME` is absolute; otherwise
-    `$HOME/.local/share/hypervibes/hypervibes.sqlite`.
-  * macOS: `$HOME/Library/Application Support/HyperVibes/hypervibes.sqlite`.
-  * Windows: `%APPDATA%\HyperVibes\hypervibes.sqlite` when `APPDATA` is absolute;
-    otherwise `<home>\AppData\Roaming\HyperVibes\hypervibes.sqlite`.
-  The dev server loads `.env`; relative path overrides resolve from the repo
-  root. The schema is created/migrated on server startup.
+    `$HOME/.local/share/hypervibes/hypervibes-documents.sqlite`.
+  * macOS: `$HOME/Library/Application Support/HyperVibes/hypervibes-documents.sqlite`.
+  * Windows: `%APPDATA%\HyperVibes\hypervibes-documents.sqlite` when `APPDATA` is absolute;
+    otherwise `<home>\AppData\Roaming\HyperVibes\hypervibes-documents.sqlite`.
+  The dev server loads `.env`; relative path overrides resolve from the repo root.
 * The executable calls `initializeConfig` before constructing the runtime. It saves
   first-run secrets in the per-user `config.json` (see `src/initialize-config.ts`).
   `loadConfig` remains pure; imports must not initialize configuration. Tests must
@@ -74,24 +71,14 @@ The dev database is a single SQLite file (no containers):
   A missing saved key with an existing database requires the original environment
   key; startup must not silently generate a replacement. OS user-cache defaults
   are defined by `defaultCacheDirectory` in `src/config.ts`.
-* **Read-only inspection with the sqlite3 CLI is fine while the server runs**
-  (the database is in WAL mode, so concurrent readers are safe):
-  ```sh
-  # Set DB to the resolved database file path described above.
-  sqlite3 -readonly "$DB" '.tables'
-  sqlite3 -readonly "$DB" 'select * from hv_agents;'
-  ```
-* Application tables are prefixed `hv_`; better-auth owns its user/session tables.
-  Agent harness tables use per-agent `pi_..._` prefixes (see `harnessPrefix` in
-  `src/agents/agent-input.ts`). Coding agents may inspect them read-only for
-  development diagnostics after checking the installed Pi storage schema and
-  scoping queries to the relevant agent/run. Never modify them by hand.
-* Never run write statements against the live dev database from scripts, tests,
-  or ad-hoc commands. Tests must use disposable SQLite files (`src/test-config.ts`).
-* If the server is not running, the file is still readable, but prefer the
-  `-readonly` flag regardless. A lock file alongside the resolved database may
-  mean the app is running or did not shut down cleanly; never remove it as part
-  of inspection.
+* **Diagnostics:** use authenticated application HTTP/server-function reads and
+  supported inspection in `src/agents/run-inspection.ts`. Do not query former
+  `hv_*` tables or inspect Durable's private tables or document storage.
+  Do not construct another runtime/harness against the live data file.
+  If supported evidence is unavailable, report the gap instead of bypassing it.
+* Never write to live storage from scripts, tests, or ad-hoc commands. Tests
+  must use disposable SQLite files (`src/test-config.ts`). Never remove lock
+  files as part of inspection.
 
 ## Running and building
 
@@ -99,7 +86,7 @@ The dev database is a single SQLite file (no containers):
 * Source startup: `pnpm start` builds and runs the compiled application.
   `pnpm start:built` runs an existing build. `pnpm build` creates frontend assets
   in `.build/` and structure-preserving backend JavaScript in `dist/`.
-  `pnpm build:server` copies SQL migrations and bundled Pine sources beside the
+  `pnpm build:server` copies bundled Pine sources beside the
   compiled modules. Keep these runtime resources when changing the build.
 * The npm executable is `bin/hypervibes.js`; it uses compiled code, not `tsx`.
   `pnpm pack` builds first. Package files use an explicit allowlist.
@@ -165,8 +152,8 @@ The dev database is a single SQLite file (no containers):
   feature scaffolding or suppress diagnostics without a documented reason.
 * Preserve explicit error handling and domain/security boundaries. Do not use
   floating-point numbers as financial authority.
-* Keep application schema ownership separate from Pi Durable's internal storage;
-  do not write its private tables directly.
+* Keep application document definitions separate from Pi Durable's internal storage;
+  never read or write its private tables directly.
 
 ### Run before commits affecting the TypeScript backend
 

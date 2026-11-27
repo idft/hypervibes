@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { inArray } from "drizzle-orm";
+import { copyDocumentValue } from "../db/document-value.js";
+import type { Tx } from "@earendil-works/pi-durable";
 import { bodyHash, canonical } from "../canonical.js";
-import { hvSubagents, type SubagentRow } from "../db/subagent-schema.js";
-import type { ApplicationDatabase } from "../db/shared-database.js";
+import type { SubagentRow } from "../db/subagent-schema.js";
+import { putSubagentDefinition, SubagentDefinitionDoc } from "./subagent-documents.js";
 import { AgentError, agentId, requestId } from "./agent-input.js";
 import { subagentInput, type SubagentInput } from "./subagent-input.js";
 import { subagentTemplate, templateDraft } from "./subagent-templates.js";
@@ -27,13 +28,15 @@ export function defaultSubagentDrafts(agent: string, request: string, model: Pic
 }
 
 /** Caller owns the application transaction; retries return edited/archived copies unchanged. */
-export async function insertDefaultSubagents(db: ApplicationDatabase, agentId: string, request: string, model: Pick<SubagentInput, "provider" | "modelId" | "thinkingLevel">): Promise<SubagentRow[]> {
+export async function insertDefaultSubagents(tx: Tx, agentId: string, request: string, model: Pick<SubagentInput, "provider" | "modelId" | "thinkingLevel">): Promise<SubagentRow[]> {
   const drafts = defaultSubagentDrafts(agentId, request, model);
-  const existing = await db.select().from(hvSubagents).where(inArray(hvSubagents.id, drafts.map((draft) => draft.id))).all();
+  const existing = (await Promise.all(drafts.map(async (draft) => (await tx.doc(SubagentDefinitionDoc, draft.id, null)).value))).filter((row): row is SubagentRow => row !== null);
   if (existing.length) {
     if (existing.length !== drafts.length || existing.some((row) => row.agentId !== agentId)) throw new AgentError("Default sub-agent import is incomplete", 409);
-    return drafts.map((draft) => existing.find((row) => row.id === draft.id)!);
+    return copyDocumentValue(drafts.map((draft) => existing.find((row) => row.id === draft.id)!));
   }
   const now = Date.now();
-  return db.insert(hvSubagents).values(drafts.map((draft) => ({ ...draft, agentId, kind: "worker" as const, nextRunAt: null, createdAt: now, updatedAt: now }))).returning().all();
+  const rows: SubagentRow[] = drafts.map((draft) => ({ ...draft, triggers: workerTriggers(draft.triggers), agentId, kind: "worker", archived: false, conversationId: null, nextRunAt: null, createdAt: now, updatedAt: now }));
+  for (const row of rows) await putSubagentDefinition(tx, row);
+  return rows;
 }

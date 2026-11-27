@@ -1,3 +1,5 @@
+import { OrderIndex } from "./order-store.js";
+import { readSubagentRuns } from "../../agents/subagent-documents.js";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import { HttpTransport, type InfoClient } from "@nktkas/hyperliquid";
@@ -43,8 +45,8 @@ describe("read-only normalization evidence", () => {
     const service = new OrderService(f.db, new HttpTransport(), { account: async () => address, authority });
     try {
       const execution = new ExecutionContextService(f.db);
-      const run = (await f.db.get<{ config: string }>("SELECT config FROM hv_subagent_runs WHERE id='run-analyst'"))!;
-      vi.spyOn(execution, "resolve").mockResolvedValue({ actor: f.analyst, config: JSON.parse(run.config) as SubagentRow });
+      const run = (await f.db.documents(async (tx) => (await readSubagentRuns(tx, "agent")).find((r) => r.id === "run-analyst")))!;
+      vi.spyOn(execution, "resolve").mockResolvedValue({ actor: f.analyst, config: run.config as SubagentRow });
       service.installAdmission(execution);
       const handle = await service.executionHandle("agent", {} as ToolExecutionApi, context);
       vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init: RequestInit) => {
@@ -57,9 +59,7 @@ describe("read-only normalization evidence", () => {
       expect(report).toMatchObject({ status: "unknown", planFingerprint: preflightFingerprint([market]), normalizedOrders: [market], checks: expect.arrayContaining([expect.objectContaining({ code: "normalization_unavailable", status: "unknown" })]) });
       expect(report.checks.some((check) => check.code === "reduce_only_exempt")).toBe(false);
       expect(authority).not.toHaveBeenCalled();
-      for (const table of ["hv_order_requests", "hv_order_actions", "hv_order_items", "hv_order_events", "hv_exchange_nonces"]) {
-        expect(await f.db.get(`SELECT count(*) AS total FROM ${table}`)).toMatchObject({ total: 0 });
-      }
+      expect(await f.db.documents(async (tx) => (await tx.doc(OrderIndex)).requests.length)).toBe(0);
     } finally { await service.close(); await f.close(); }
   });
 });

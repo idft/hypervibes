@@ -9,6 +9,8 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
+import { putAuthRecord } from "../db/auth-schema.js";
+import { putSubagentRun, SubagentRunDoc } from "./subagent-documents.js";
 import type { SubagentInput } from "./subagent-input.js";
 import { researchInput } from "../memory/test-fixture.js";
 
@@ -23,7 +25,9 @@ describe("trusted tool actor resolution and assignment snapshots", () => {
     directory = mkdtempSync(join(tmpdir(), "hv-origin-")); faux = fauxProvider(); models = createModels(); models.setProvider(faux.provider);
     const opened = vi.spyOn(Harness, "open");
     runtime = await createRuntime(config(), options());
-    await runtime.database.run("INSERT INTO hv_users(id,name,email) VALUES ('owner','Owner','owner@example.test')");
+    await runtime.database.documents(async (tx) => {
+      await putAuthRecord(tx, "hvUsers", { id: "owner", name: "Owner", email: "owner@example.test", emailVerified: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    });
     agentId = (await runtime.agents.create("owner", "Desk", randomUUID(), `0x${"a".repeat(40)}`)).id;
     harness = await opened.mock.results[0]!.value as Harness;
     runtime.start(); await runtime.agents.subagents.tick();
@@ -124,8 +128,8 @@ describe("trusted tool actor resolution and assignment snapshots", () => {
   it("resolves worker tool calls to their active run and its frozen configuration", async () => {
     const config = settings({ tools: ["record_trade_decision"], persistent: false });
     const worker = await runtime.agents.subagents.create("owner", agentId, config, randomUUID());
-    const frozen = { ...config, id: worker.id, agentId, kind: "worker" as const, templateOrigin: null, nextRunAt: null, createdAt: 1, updatedAt: 1 };
-    await runtime.database.run("INSERT INTO hv_subagent_runs(id,agent_id,subagent_id,request_id,source,task,config,status,conversation_id,created_at) VALUES ('resolve-run',? ,?,'resolve-request','manual','Observe',?,'running',555,1)", agentId, worker.id, JSON.stringify(frozen));
+    const frozen = { ...worker, ...config };
+    await runtime.database.documents((tx) => putSubagentRun(tx, { id: "resolve-run", agentId, subagentId: worker.id, requestId: "resolve-request", source: "manual", task: "Observe", config: frozen, status: "running", conversationId: 555, createdAt: 1, parentRunId: null, childLabel: null, instrument: null, startHash: null, phase: "executing", deadlineAt: null, deliveredAt: null, taskId: null, result: "", finishedAt: null, reportedAt: null }));
     runtime.agents.execution.bind(agentId, {
       conversation: async () => ({ commit: async (callback: (tx: unknown) => Promise<void>) => callback({ submissionByRequest: async (_conversation: number, request: string) => request === "assignment:resolve-run" ? { entry: 10 } : { entry: 30 } }) }),
     } as unknown as Harness, 1 as ConversationId);
@@ -139,14 +143,17 @@ describe("trusted tool actor resolution and assignment snapshots", () => {
     expect(resolved.actor).toMatchObject({ agentId, subagentId: worker.id, runId: "resolve-run" });
     expect(resolved.config.tools).toContain("record_trade_decision");
     // A tool permission that was never granted cannot be authorized through actor resolution.
-    await expect(runtime.database.transaction((tx) => runtime.agents.execution.authorize(tx, resolved.actor, "publish_research"))).rejects.toThrow();
-    await runtime.database.run("UPDATE hv_subagent_runs SET status='completed' WHERE id='resolve-run'");
-    await runtime.database.run("INSERT INTO hv_subagent_runs(id,agent_id,subagent_id,request_id,source,task,config,status,conversation_id,created_at) VALUES ('new-run',?,?,'new-request','manual','New',?,'running',555,2)", agentId, worker.id, JSON.stringify(frozen));
+    await expect(runtime.database.documents((tx) => runtime.agents.execution.authorize(tx, resolved.actor, "publish_research"))).rejects.toThrow();
+    await runtime.database.documents(async (tx) => {
+      const run = (await tx.doc(SubagentRunDoc, "resolve-run", null)).value!;
+      run.status = "completed";
+      await putSubagentRun(tx, { ...run, id: "new-run", requestId: "new-request", task: "New", status: "running", createdAt: 2 });
+    });
     // Replay and even first-time delayed resolution of an older call must not
     // become an effect of the newer assignment in this persistent conversation.
     expect((await runtime.agents.execution.resolve(agentId, fakeApi, context)).actor.runId).toBe("resolve-run");
     memos.clear();
     expect((await runtime.agents.execution.resolve(agentId, fakeApi, context)).actor.runId).toBe("resolve-run");
-    await expect(runtime.database.transaction((tx) => runtime.agents.execution.authorize(tx, resolved.actor, "record_trade_decision"))).rejects.toThrow("no longer active");
+    await expect(runtime.database.documents((tx) => runtime.agents.execution.authorize(tx, resolved.actor, "record_trade_decision"))).rejects.toThrow("no longer active");
   });
 });

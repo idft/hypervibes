@@ -1,18 +1,10 @@
-import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
-import { hvAgents } from "./agent-schema.js";
+type JsonShape<T> = T extends readonly (infer V)[] ? JsonShape<V>[] : T extends object ? { [K in keyof T]: JsonShape<T[K]> } : T;
+import { defineDocFamily, type Tx } from "@earendil-works/pi-durable";
+import type { ChartContext, ChartDocument } from "../charts/contracts.js";
+export type ChartHistory = { past: { document: ChartDocument; label: string }[]; future: { document: ChartDocument; label: string }[]; label: string };
+export type ChartLayoutRecord = { id: string; document: ChartDocument; revision: number; history: ChartHistory; updatedAt: number };
+export type ChartSnapshotRecord = { id: string; context: ChartContext; image: string | null; requestHash: string };
+export type ChartDocuments = { layouts: Record<string, ChartLayoutRecord>; snapshots: Record<string, ChartSnapshotRecord>; operations: Record<string, { hash: string; result: string }> };
+export const ChartDocuments = defineDocFamily<JsonShape<ChartDocuments>, null>({ kind: "hv.charts", scope: "session", family: true, version: 1, initial: () => ({ layouts: {}, snapshots: {}, operations: {} }), checkpointWhen: () => true });
 
-export const hvChartLayouts = sqliteTable("hv_chart_layouts", {
-  id: text("id").primaryKey(), agentId: text("agent_id").notNull().references(() => hvAgents.id, { onDelete: "cascade" }),
-  document: text("document").notNull(), revision: integer("revision").notNull().default(0),
-  history: text("history").notNull(), updatedAt: integer("updated_at").notNull(),
-}, (table) => [index("hv_chart_layouts_agent_idx").on(table.agentId, table.updatedAt)]);
-
-export const hvChartOperations = sqliteTable("hv_chart_operations", {
-  agentId: text("agent_id").notNull().references(() => hvAgents.id, { onDelete: "cascade" }),
-  key: text("key").notNull(), hash: text("hash").notNull(), result: text("result").notNull(),
-}, (table) => [primaryKey({ columns: [table.agentId, table.key] })]);
-
-export const hvChartSnapshots = sqliteTable("hv_chart_snapshots", {
-  id: text("id").notNull(), agentId: text("agent_id").notNull().references(() => hvAgents.id, { onDelete: "cascade" }),
-  requestHash: text("request_hash").notNull(), context: text("context").notNull(), image: text("image"), createdAt: integer("created_at").notNull(),
-}, (table) => [primaryKey({ columns: [table.agentId, table.id] }), index("hv_chart_snapshots_agent_idx").on(table.agentId, table.createdAt)]);
+export async function deleteAgentCharts(tx: Tx, agentId: string): Promise<void> { await tx.retireDoc(ChartDocuments, agentId); }

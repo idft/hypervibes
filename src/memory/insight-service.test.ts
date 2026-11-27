@@ -1,3 +1,6 @@
+import { insightDocuments } from "./insight-service.js";
+import { memoryDocuments } from "./documents.js";
+import { readSubagentRuns, putSubagentRun, readSubagentDefinitions, putSubagentDefinition } from "../agents/subagent-documents.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { InsightConflict } from "./insight-service.js";
 import { memoryFixture, researchInput } from "./test-fixture.js";
@@ -22,7 +25,7 @@ describe("versioned insights", () => {
     await expect(insight.append(f.analyst, "no-write-tools", input("Unauthorized"))).rejects.toThrow("permitted");
     await expect(insight.current("agent", { kind: "worker", subagentId: "foreign" })).rejects.toThrow("not found");
     await expect(insight.append(f.reviewer, "foreign-write", input("Unauthorized", { scope: { kind: "worker", subagentId: "foreign" } }))).rejects.toThrow();
-    await f.db.run("UPDATE hv_subagents SET archived=1,enabled=0 WHERE id='analyst'");
+    await f.db.documents(async tx => { const row = (await readSubagentDefinitions(tx,"agent")).find(row => row.id === "analyst")!; await putSubagentDefinition(tx,{...row,archived: true,enabled: false}); });
     expect((await insight.revision("agent", worker, 1)).content).toBe("Specific guidance");
   });
   it("CAS replacement has one winner, audited clears, immutable history, and draft-friendly conflicts", async () => {
@@ -46,7 +49,7 @@ describe("versioned insights", () => {
     const firstInput = input("Original", { expectedVersion: 0 });
     const original = await insight.replace(f.reviewer, "original", firstInput);
     await insight.append(f.operator, "newer", input("Later finding"));
-    await f.db.run("UPDATE hv_subagent_runs SET status='completed' WHERE id='run-reviewer'");
+    await f.db.documents(async tx => { const run = (await readSubagentRuns(tx,"agent")).find(row => row.id === "run-reviewer")!; await putSubagentRun(tx,{...run,status: "completed"}); });
     ({ insight } = await f.reopen());
     expect(await insight.replace(f.reviewer, "original", firstInput)).toEqual(original);
     expect((await insight.current("agent", scope)).version).toBe(2);
@@ -56,18 +59,18 @@ describe("versioned insights", () => {
   it("rejects overflows and missing evidence atomically, without successful receipts or empty sets", async () => {
     const { insight } = f.services();
     await expect(insight.append(f.operator, "missing", input("Finding", { evidenceRefs: ["m9"] }))).rejects.toThrow("not found");
-    expect(await f.db.get("SELECT count(*) AS total FROM hv_insight_sets")).toMatchObject({ total: 0 });
+    expect(await f.db.documents(async tx => ({total: Number((await tx.doc(insightDocuments,JSON.stringify(["agent","agent",null]),null)).revisions.length > 0)}))).toMatchObject({ total: 0 });
     await insight.replace(f.operator, "full", input("x".repeat(8000), { expectedVersion: 0 }));
     await expect(insight.append(f.operator, "overflow", input("One more"))).rejects.toThrow("consolidate");
-    expect(await f.db.get("SELECT count(*) AS total FROM hv_insight_revisions")).toMatchObject({ total: 1 });
-    expect(await f.db.get("SELECT count(*) AS total FROM hv_memory_operations")).toMatchObject({ total: 1 });
+    expect(await f.db.documents(async tx => ({total: (await tx.doc(insightDocuments,JSON.stringify(["agent","agent",null]),null)).revisions.length}))).toMatchObject({ total: 1 });
+    expect(await f.db.documents(async tx => ({total: Object.keys((await tx.doc(memoryDocuments,"agent",null)).operations).length}))).toMatchObject({ total: 1 });
     await expect(insight.replace(f.operator, "stale", input("Draft", { expectedVersion: 0 }))).rejects.toMatchObject({ currentVersion: 1, status: 409 });
     await expect(insight.append(f.operator, "large-append", input("x".repeat(2001)))).rejects.toThrow("2000");
   });
   it("snapshots both heads in a caller-owned transaction and retains copied contents after edits", async () => {
     const { insight } = f.services();
     await insight.append(f.operator, "general", input("General"));
-    const snapshots = await f.db.transaction(async (tx) => ({ general: await insight.snapshotTx(tx, "agent", scope), worker: await insight.snapshotTx(tx, "agent", { kind: "worker", subagentId: "analyst" }) }));
+    const snapshots = await f.db.documents(async (tx) => ({ general: await insight.snapshotTx(tx, "agent", scope), worker: await insight.snapshotTx(tx, "agent", { kind: "worker", subagentId: "analyst" }) }));
     await insight.append(f.operator, "later", input("Later"));
     expect(snapshots.general).toEqual({ scope, version: 1, content: "General" });
     expect(snapshots.worker).toMatchObject({ version: 0, content: "" });

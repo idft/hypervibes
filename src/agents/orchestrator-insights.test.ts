@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
+import { putAuthRecord } from "../db/auth-schema.js";
 import { OrchestratorInsightsDoc, orchestratorInsightsSection } from "./orchestrator-insights.js";
 import type { SubagentInput } from "./subagent-input.js";
 import { configurationToolNames } from "./configuration-contracts.js";
@@ -40,7 +41,9 @@ describe("orchestrator insight injection", () => {
     requests = []; faux = fauxProvider(); models = createModels(); models.setProvider(faux.provider);
     const opened = vi.spyOn(Harness, "open");
     runtime = await createRuntime(config(), options());
-    await runtime.database.run("INSERT INTO hv_users(id,name,email) VALUES ('owner','Owner','owner@example.test')");
+    await runtime.database.documents(async (tx) => {
+      await putAuthRecord(tx, "hvUsers", { id: "owner", name: "Owner", email: "owner@example.test", emailVerified: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    });
     agentId = (await runtime.agents.create("owner", "Desk", randomUUID(), `0x${"a".repeat(40)}`)).id;
     harness = await opened.mock.results[0]!.value as Harness;
     main = await harness.root(context);

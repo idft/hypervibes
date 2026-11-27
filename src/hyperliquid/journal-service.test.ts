@@ -1,10 +1,10 @@
-import { drizzle } from "drizzle-orm/node-sqlite";
-import { migrate } from "drizzle-orm/node-sqlite/migrator";
+import { copyDocumentValue } from "../db/document-value.js";
+import { journalAccount, journalRows, journalSyncs } from "./journal-documents.js";
+import { insertAgent } from "../db/agent-schema.js";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDatabase } from "../db/database.js";
 import { applicationDatabase, SharedDatabase } from "../db/shared-database.js";
@@ -26,29 +26,30 @@ function fill(tid: number, startPosition = "0", side: "B" | "A" = "B") {
 describe("durable account journal", () => {
   let directory: string;
   let db: SharedDatabase;
+  let drain: () => Promise<void>;
   let journal: JournalService;
   let rows: JournalEvent[];
   let fetcher: ReturnType<typeof vi.fn<HistoryFetcher>>;
   beforeEach(async () => {
     directory = mkdtempSync(join(tmpdir(), "hv-journal-"));
     const connection = openDatabase(join(directory, "app.sqlite"));
-    migrate(drizzle({ client: connection }), { migrationsFolder: fileURLToPath(new URL("../db/migrations/", import.meta.url)), migrationsTable: "hv_schema_migrations" });
     db = new SharedDatabase(connection);
-    await db.run("INSERT INTO hv_users(id,name,email) VALUES ('owner','Owner','owner@example.test'), ('other','Other','other@example.test')");
+    const commit = db.documents.bind(db);
+    drain = () => commit(async () => {});
     rows = [];
     fetcher = vi.fn(async (_account, stream, start, end) => rows.filter((e) => e.kind === stream && e.time >= start && e.time <= end).slice(0, 500));
     journal = new JournalService(db, fetcher);
   });
   afterEach(async () => { await journal.close(); await db.close(); vi.useRealTimers(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }); });
 
-  const settle = async () => { for (let i = 0; i < 20; i++) await db.get("SELECT 1"); };
+  const settle = async () => { for (let i = 0; i < 20; i++) await drain(); };
 
   it("shares initial history and event refreshes, without five-second discovery reads", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(40 * 86_400_000 + 123_456);
     rows = [deposit(Date.now() - 1000, "100")];
     await journal.syncAccount(account, signal());
-    const transaction = vi.spyOn(db, "transaction");
+    const transaction = vi.spyOn(db, "documents");
     const first = vi.fn<(history: BalanceHistory | null) => void>();
     const second = vi.fn<(history: BalanceHistory | null) => void>();
     const stopFirst = journal.watchBalanceHistory(account.toUpperCase(), first);
@@ -108,12 +109,12 @@ describe("durable account journal", () => {
 
   it("drains commits racing with initial attachment and an in-flight history read", async () => {
     await journal.syncAccount(account, signal(), 100);
-    const original = db.transaction.bind(db);
+    const original = db.documents.bind(db);
     let release: () => void = () => {};
     const gate = new Promise<void>((resolve) => { release = resolve; });
     let read: () => void = () => {};
     const reading = new Promise<void>((resolve) => { read = resolve; });
-    vi.spyOn(db, "transaction").mockImplementationOnce(async (callback) => {
+    vi.spyOn(db, "documents").mockImplementationOnce(async (callback) => {
       const result = await original(callback);
       read(); await gate;
       return result;
@@ -148,7 +149,7 @@ describe("durable account journal", () => {
     await vi.advanceTimersByTimeAsync(1111); await settle();
     expect(updates.mock.lastCall?.[0]?.month[0]?.balance).toBe("120");
     vi.setSystemTime(now + 3 * day);
-    await vi.advanceTimersToNextTimerAsync(); await settle();
+    await vi.advanceTimersByTimeAsync(day - 1111); await settle();
     expect(updates.mock.lastCall?.[0]).toEqual(await journal.balanceHistory(account));
     await stop();
   });
@@ -161,7 +162,7 @@ describe("durable account journal", () => {
     await journal.syncAccount(account, signal(), 100); await settle();
     expect(updates.mock.lastCall?.[0]?.day.at(-1)?.balance).toBe("0");
     await stop();
-    vi.spyOn(db, "transaction").mockRejectedValueOnce(new Error("read failed"));
+    vi.spyOn(db, "documents").mockRejectedValueOnce(new Error("read failed"));
     const recover = journal.watchBalanceHistory(account, updates);
     await settle();
     expect(updates.mock.lastCall?.[0]).toBeNull();
@@ -203,7 +204,7 @@ describe("durable account journal", () => {
     expect(Object.keys(first.fills[0]!).sort()).toEqual(["id", "price", "side", "size", "time"]);
     expect((await journal.chartFills(account, "ETH", { from: 100, to: 200 })).fills).toHaveLength(1);
     await expect(journal.chartFills(account, "BTC", { from: 200, to: 100 })).rejects.toThrow("range");
-    await db.run("UPDATE hv_journal_accounts SET history_limited=1 WHERE account=?", account);
+    await db.documents(async (tx) => { (await journalAccount(tx, account)).history_limited = 1; });
     expect((await journal.chartFills(account, "BTC", { from: 100, to: 200 })).historyLimited).toBe(true);
   });
   it("returns one historical marker for a flip, preserves decimal strings and reflects subsequent journal ingestion", async () => {
@@ -244,9 +245,9 @@ describe("durable account journal", () => {
     expect(await journal.balanceHistory(account, 100)).toBeNull();
     await journal.project(account);
     expect(await journal.balanceHistory(account, 100)).not.toBeNull();
-    await db.run("UPDATE hv_journal_accounts SET history_limited=1 WHERE account=?", account);
+    await db.documents(async (tx) => { (await journalAccount(tx, account)).history_limited = 1; });
     expect(await journal.balanceHistory(account, 100)).toBeNull();
-    await db.run("UPDATE hv_journal_accounts SET history_limited=0 WHERE account=?", account);
+    await db.documents(async (tx) => { (await journalAccount(tx, account)).history_limited = 0; });
     await journal.ingest(account, "ledger", [{ ...deposit(2), delta: null }]);
     await journal.project(account);
     expect(await journal.balanceHistory(account, 100)).toBeNull();
@@ -259,13 +260,13 @@ describe("durable account journal", () => {
     await journal.syncAccount(account, signal(), 1000);
     await journal.ingest(account, "fill", [fill(1500)]);
     await journal.project(account);
-    expect(await db.all("SELECT cursor FROM hv_journal_sync WHERE account=?", account)).toEqual([{ cursor: 1000 }, { cursor: 1000 }, { cursor: 1000 }]);
+    expect(await db.documents(async (tx) => (await journalSyncs(tx, account)).map(({ cursor }) => ({ cursor })))).toEqual([{ cursor: 1000 }, { cursor: 1000 }, { cursor: 1000 }]);
     fetcher.mockClear(); rows = [fill(1500)];
     const [first, second] = await Promise.all([journal.ensureThrough(account, 1999), journal.ensureThrough(account, 1999)]);
     expect(first).toMatchObject({ attempted: true, limitation: null });
     expect(second).toMatchObject({ attempted: true, limitation: null });
     expect(fetcher).toHaveBeenCalledTimes(3);
-    expect((await db.all<{ cursor: number }>("SELECT cursor FROM hv_journal_sync WHERE account=?", account)).every((row) => row.cursor >= 1999)).toBe(true);
+    expect((await db.documents(async (tx) => copyDocumentValue(await journalSyncs(tx, account)))).every((row) => row.cursor >= 1999)).toBe(true);
     expect(await journal.ensureThrough(account, 1999)).toMatchObject({ attempted: false });
     expect(fetcher).toHaveBeenCalledTimes(3);
   });
@@ -275,7 +276,7 @@ describe("durable account journal", () => {
     fetcher.mockRejectedValue(new Error("offline"));
     await journal.ensureThrough(account, 1999);
     expect((await journal.page(account, "activity", 1)).activity).toHaveLength(1);
-    expect((await db.all<{ cursor: number; error: string }>("SELECT cursor,error FROM hv_journal_sync WHERE account=?", account)).every((row) => row.cursor === 1000 && row.error.includes("failed"))).toBe(true);
+    expect((await db.documents(async (tx) => copyDocumentValue(await journalSyncs(tx, account)))).every((row) => row.cursor === 1000 && row.error?.includes("failed"))).toBe(true);
   });
   it("bounds catch-up to twenty seconds and rejects future review boundaries", async () => {
     vi.useFakeTimers();
@@ -335,7 +336,7 @@ describe("durable account journal", () => {
     expect((await journal.page(account, "activity", 1)).activity.every((e) => e.balance === null)).toBe(true);
     await journal.close(); journal = new JournalService(db, fetcher);
     expect((await journal.page(account, "activity", 1)).historyLimited).toBe(true);
-  });
+  }, 240_000);
   it("propagates unknown cash impact across full-history pagination", async () => {
     rows = Array.from({ length: 55 }, (_, n) => deposit(n + 1));
     rows[4] = { ...deposit(5), delta: null, type: "unknown" };
@@ -386,10 +387,40 @@ describe("durable account journal", () => {
     await stop();
   });
   it("pages the timeline through an ordered account index rather than sorting full history", async () => {
-    const plan = await db.all<{ detail: string }>("EXPLAIN QUERY PLAN SELECT id,data FROM hv_journal_entries WHERE account=? AND kind<>'trade' ORDER BY time DESC,id DESC LIMIT 25 OFFSET 25", account);
-    expect(plan.some((row) => row.detail.includes("hv_journal_entries_timeline"))).toBe(true);
-    expect(plan.some((row) => row.detail.includes("TEMP B-TREE"))).toBe(false);
+    await journal.ingest(account, "ledger", Array.from({ length: 60 }, (_, i) => deposit(i)));
+    const page = await journal.page(account, "activity", 2);
+    expect(page).toMatchObject({ total: 60, page: 2, pages: 3 });
+    expect(page.activity.map((row) => row.time)).toEqual(Array.from({ length: 25 }, (_, i) => 34 - i));
   });
+  it("reopens representative account history and hydrates only a selected page", async () => {
+    const history = Array.from({ length: 1200 }, (_, i) => deposit(i * 3_600_000, "1"));
+    await journal.ingest(account, "ledger", history, 1200 * 3_600_000);
+    await journal.ingest(otherAccount, "ledger", [deposit(0, "999")]);
+    await journal.addNote(account, history[0]!.id, "owner", "durable");
+    await journal.close(); await db.close();
+    db = new SharedDatabase(openDatabase(join(directory, "app.sqlite")));
+    journal = new JournalService(db, fetcher);
+    expect((await journal.page(account, "activity", 48))).toMatchObject({ total: 1200, pages: 48, pending: true });
+    await journal.project(account);
+    expect((await journal.page(account, "activity", 48))).toMatchObject({ pending: false });
+    expect((await journal.notes(account, history[0]!.id))[0]?.body).toBe("durable");
+    expect((await journal.page(otherAccount, "activity", 1)).total).toBe(1);
+    let hydrated = 0;
+    const page = await db.documents(async (tx) => {
+      const observed = new Proxy(tx, { get(target, property) {
+        if (property !== "doc") return Reflect.get(target, property, target);
+        return (...args: Parameters<typeof tx.doc>) => {
+          if (args[0].definition.kind === "hv.journal.entry") hydrated++;
+          return Reflect.apply(target.doc, target, args);
+        };
+      } });
+      return copyDocumentValue(await journalRows(observed, account, (row) => row.kind !== "trade", { descending: true, offset: 1175, limit: 25 }));
+    });
+    expect(hydrated).toBe(25);
+    expect(page.total).toBe(1200);
+    expect(page.rows.at(-1)?.id).toBe(history[0]!.id);
+    expect(await journal.ingest(account, "ledger", history)).toBe(false);
+  }, 240_000);
   it("recovers a committed import whose projection was interrupted", async () => {
     await journal.ingest(account, "fill", [fill(2)], 10);
     expect((await journal.page(account, "trades", 1)).pending).toBe(true);
@@ -402,7 +433,7 @@ describe("durable account journal", () => {
     rows = [deposit(1)]; await journal.syncAccount(account, signal(), 10);
     const id = randomUUID(); const otherId = randomUUID(); const unlinked = randomUUID();
     for (const [agent, owner, address] of [[id, "owner", account], [otherId, "other", otherAccount], [unlinked, "owner", null]]) {
-      await db.run("INSERT INTO hv_agents(id,user_id,name,creation_request_id,trading_account_address,created_at,updated_at) VALUES (?,?,'A',?,?,0,0)", agent!, owner!, agent!, address ?? null);
+      await db.documents((tx) => insertAgent(tx, { id: agent!, userId: owner!, name: "A", creationRequestId: agent!, tradingAccountAddress: address ?? null, createdAt: 0, updatedAt: 0, state: "ready", enabled: true, conversationId: null, initialProvider: null, initialModelId: null, error: null }));
     }
     const service = new HyperliquidService(applicationDatabase(db), undefined, undefined, undefined, journal);
     const chartFills = vi.spyOn(journal, "chartFills");

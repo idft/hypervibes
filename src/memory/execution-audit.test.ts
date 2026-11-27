@@ -1,3 +1,8 @@
+import { copyDocumentValue } from "../db/document-value.js";
+import { updateAgent } from "../db/agent-schema.js";
+import { journalAccount, putJournalEntry, flushJournalIndexes } from "../hyperliquid/journal-documents.js";
+import { orderDocuments, requestDocument } from "../hyperliquid/orders/order-store.js";
+import { readSubagentRuns, putSubagentRun } from "../agents/subagent-documents.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { memoryFixture } from "./test-fixture.js";
 import { executionAudit } from "./execution-audit.js";
@@ -13,9 +18,9 @@ describe("bounded read-only execution audit and trusted request provenance", () 
     f = await memoryFixture();
     vi.spyOn(Date, "now").mockImplementation(() => f.now);
     store = new OrderStore(f.db);
-    await f.db.run("UPDATE hv_agents SET trading_account_address=? WHERE id='agent'", account);
-    await f.db.run("UPDATE hv_agents SET trading_account_address=? WHERE id='other'", `0x${"cd".repeat(20)}`);
-    await f.db.run("INSERT INTO hv_journal_accounts(account) VALUES (?)", account);
+    await f.db.documents(tx => updateAgent(tx,"agent",{tradingAccountAddress: account}));
+    await f.db.documents(tx => updateAgent(tx,"other",{tradingAccountAddress: `0x${"cd".repeat(20)}`}));
+    await f.db.documents(tx => journalAccount(tx,account));
   });
   afterEach(async () => { await f.close(); vi.restoreAllMocks(); });
   const bounds = () => ({ start: f.now, end: f.now + 1 });
@@ -27,7 +32,7 @@ describe("bounded read-only execution audit and trusted request provenance", () 
     return { row, input, actions };
   }
   async function fill(id: string, oid: number, value?: string) {
-    await f.db.run("INSERT INTO hv_journal_entries(account,id,kind,time,data) VALUES (?,?,'fill',?,?)", account, id, f.now, JSON.stringify({ symbol: "BTC", fee: "0.00000001", pnl: "0", fill: { size: "0.00000001", price: "100000.0001" }, raw: { oid, cloid: value } }));
+    await f.db.documents(async tx => { await putJournalEntry(tx,account,{id,kind: "fill",time: f.now,data: JSON.stringify({symbol: "BTC",fee: "0.00000001",pnl: "0",fill: {size: "0.00000001",price: "100000.0001"},raw: {oid,cloid: value}}),balance: null,active: true,noteCount: 0}); await flushJournalIndexes(tx); });
   }
   it("joins exact fills to submit requests/decisions and host provenance, never to cancellation origin", async () => {
     const decision = await f.services().memory.recordDecision(f.analyst, "decision", { topic: "entry", instrument: "BTC", summary: "Entry", content: "Rationale", payload: { version: 1, action: "enter", direction: "long", reason: "Observe", researchRefs: [], plan: "TP/SL" } });
@@ -53,7 +58,7 @@ describe("bounded read-only execution audit and trusted request provenance", () 
   it("paginates timestamp ties without loss and preserves unknown provenance", async () => {
     await request("untracked", undefined);
     // Explicitly model a legacy/non-model request, with no provenance row.
-    await f.db.run("DELETE FROM hv_order_request_provenance");
+    await f.db.documents(async tx => { for (const doc of await orderDocuments(tx)) doc.provenance = null; });
     await fill("a", 123); await fill("b", 999); await fill("c", 999);
     const first = await executionAudit(f.db, "agent", { ...bounds(), section: "fills", limit: 2 });
     const second = await executionAudit(f.db, "agent", { ...bounds(), section: "fills", limit: 2, before: first.next });
@@ -63,18 +68,18 @@ describe("bounded read-only execution audit and trusted request provenance", () 
   });
   it("retains the original provenance on retries, after terminal runs and reopen", async () => {
     const { row, input, actions } = await request("entry");
-    await f.db.run("UPDATE hv_subagent_runs SET status='completed' WHERE id='run-analyst'");
+    await f.db.documents(async tx => { const run = (await readSubagentRuns(tx,"agent")).find(row => row.id === "run-analyst")!; await putSubagentRun(tx,{...run,status: "completed"}); });
     await f.reopen(); store = new OrderStore(f.db);
     expect((await store.prepare("agent", account, "entry", "submit", input, actions, f.reviewer)).id).toBe(row.id);
-    expect(await f.db.get("SELECT producer_subagent_id,source_run_id,conversation_id,tool_task_id FROM hv_order_request_provenance WHERE request_id=?", row.id)).toMatchObject({ producer_subagent_id: "analyst", source_run_id: "run-analyst", conversation_id: 1, tool_task_id: 2 });
+    expect(await f.db.documents(async tx => copyDocumentValue((await requestDocument(tx,row.id)).provenance))).toMatchObject({ producerSubagentId: "analyst", sourceRunId: "run-analyst", conversationId: 1, toolTaskId: 2 });
   });
   it("rolls back the entire request if trusted provenance is invalid or no longer active", async () => {
     await expect(request("cross-agent", { ...f.analyst, agentId: "other" })).rejects.toThrow("Invalid execution provenance");
     await expect(request("cross-run", { ...f.analyst, runId: "run-reviewer" })).rejects.toThrow("does not match");
-    await f.db.run("UPDATE hv_subagent_runs SET status='completed' WHERE id='run-analyst'");
+    await f.db.documents(async tx => { const run = (await readSubagentRuns(tx,"agent")).find(row => row.id === "run-analyst")!; await putSubagentRun(tx,{...run,status: "completed"}); });
     await expect(request("terminal")).rejects.toThrow("no longer active");
-    expect(await f.db.get("SELECT count(*) AS total FROM hv_order_requests")).toMatchObject({ total: 0 });
-    expect(await f.db.get("SELECT count(*) AS total FROM hv_order_actions")).toMatchObject({ total: 0 });
+    expect(await f.db.documents(async tx => ({total: (await orderDocuments(tx)).length}))).toMatchObject({ total: 0 });
+    expect(await f.db.documents(async tx => ({total: (await orderDocuments(tx)).reduce((n,row) => n+row.actions.length,0)}))).toMatchObject({ total: 0 });
   });
   it("returns decisions without inventing requests or absent rationale", async () => {
     await f.services().memory.recordDecision(f.analyst, "hold", { topic: "hold", summary: "Hold", content: "Observe only", payload: { version: 1, action: "hold", direction: null, reason: "Wait", researchRefs: [], plan: "" } });

@@ -6,10 +6,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { hvUsers } from "../db/auth-schema.js";
+import { putAuthRecord } from "../db/auth-schema.js";
+import { providerConnections, installation as installationDoc } from "../db/provider-schema.js";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
-import { SqliteCredentials } from "./credential-store.js";
+import { DocumentCredentials } from "./credential-store.js";
 import type { LoginView } from "./provider-service.js";
 import { AgentEventStreams } from "../web/agent-events.js";
 
@@ -77,10 +78,10 @@ describe("per-user providers", () => {
     faux = fauxProvider({ provider: ref.provider, models: [{ id: "small" }, { id: "large", reasoning: true }] });
     refresh = vi.fn(async (credential: OAuthCredential) => ({ ...credential, access: "renewed-access", refresh: "rotated-refresh", expires: Date.now() + 3_600_000 }));
     runtime = await createRuntime(config(), options());
-    await runtime.db.insert(hvUsers).values([
-      { id: "owner", name: "Owner", email: "owner@example.test" },
-      { id: "other", name: "Other", email: "other@example.test" },
-    ]).run();
+    await runtime.db.documents(async (tx) => {
+      await putAuthRecord(tx, "hvUsers", { id: "owner", name: "Owner", email: "owner@example.test" });
+      await putAuthRecord(tx, "hvUsers", { id: "other", name: "Other", email: "other@example.test" });
+    });
     runtime.start();
   });
   afterEach(async () => {
@@ -189,14 +190,18 @@ describe("per-user providers", () => {
     expect(settings.models).toHaveLength(2);
     expect(settings.providers[0]).toMatchObject({ connected: true, configured: true, authType: "api_key" });
     expect(JSON.stringify(settings)).not.toContain("key-secret");
-    const rows = await runtime.database.all<{ ciphertext: Uint8Array }>("SELECT ciphertext FROM hv_provider_connections");
+    const rows = await runtime.db.documents(async (tx) => {
+      const values: { ciphertext: string }[] = [];
+      for (const id of ["owner", "other"]) values.push(...Object.values((await tx.doc(providerConnections, id, null)).connections).map((row) => ({ ciphertext: row.ciphertext })));
+      return values;
+    });
     expect(rows).toHaveLength(2);
-    expect(rows.every((row) => !Buffer.from(row.ciphertext).toString().includes("secret"))).toBe(true);
-    const installation = await runtime.database.get("SELECT device_id FROM hv_installation");
+    expect(rows.every((row) => !Buffer.from(row.ciphertext, "base64").toString().includes("secret"))).toBe(true);
+    const installation = await runtime.db.documents(async (tx) => (await tx.doc(installationDoc)).deviceId);
     await runtime.close();
     runtime = await createRuntime(config(), options());
     expect((await runtime.providers.settings("owner")).models).toHaveLength(2);
-    expect(await runtime.database.get("SELECT device_id FROM hv_installation")).toEqual(installation);
+    expect(await runtime.db.documents(async (tx) => (await tx.doc(installationDoc)).deviceId)).toEqual(installation);
     expect((await (await runtime.providers.models("other")).getAuth(ref.provider))?.auth.apiKey).toBe("other-secret");
   });
 
@@ -258,9 +263,9 @@ describe("per-user providers", () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it("serializes OAuth refresh without holding the shared SQL queue, persists rotated tokens and prevents resurrection on logout", async () => {
+  it("serializes OAuth refresh without holding an application commit, persists rotated tokens and prevents resurrection on logout", async () => {
     await connect("owner", "valid-callback", "oauth");
-    const store = new SqliteCredentials(runtime.db, "owner", config().encryptionKey);
+    const store = new DocumentCredentials(runtime.db, "owner", config().encryptionKey);
     await store.modify(ref.provider, async (current) => ({ ...current as OAuthCredential, expires: 0 }));
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -272,7 +277,7 @@ describe("per-user providers", () => {
     const first = models.getAuth(ref.provider);
     const second = models.getAuth(ref.provider);
     await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
-    expect(await runtime.database.get("SELECT 1 AS available")).toEqual({ available: 1 });
+    expect(await runtime.db.documents(async () => true)).toBe(true);
     const logout = runtime.providers.disconnect("owner", ref.provider);
     release();
     await Promise.all([first, second, logout]);
@@ -283,7 +288,7 @@ describe("per-user providers", () => {
 
   it("preserves credentials on refresh failure and never falls back to a server key", async () => {
     await connect("owner", "valid-callback", "oauth");
-    const store = new SqliteCredentials(runtime.db, "owner", config().encryptionKey);
+    const store = new DocumentCredentials(runtime.db, "owner", config().encryptionKey);
     await store.modify(ref.provider, async (current) => ({ ...current as OAuthCredential, expires: 0 }));
     refresh.mockRejectedValue(new Error("secret provider failure"));
     vi.stubEnv("HV_TEST_PROVIDER_API_KEY", "server-key");
@@ -425,10 +430,13 @@ describe("per-user providers", () => {
   it("rejects ciphertext copied between users or tampered with", async () => {
     await connect();
     await connect("other", "other-key");
-    await runtime.database.run("UPDATE hv_provider_connections SET ciphertext = (SELECT ciphertext FROM hv_provider_connections WHERE user_id = 'owner') WHERE user_id = 'other'");
+    await runtime.db.documents(async (tx) => {
+      const owner = (await tx.doc(providerConnections, "owner", null)).connections[ref.provider]!;
+      (await tx.doc(providerConnections, "other", null)).connections[ref.provider]!.ciphertext = owner.ciphertext;
+    });
     expect(await runtime.providers.choices("other")).toEqual([]);
     expect(await runtime.providers.choices("owner")).toHaveLength(2);
-    await runtime.database.run("UPDATE hv_provider_connections SET ciphertext = zeroblob(32) WHERE user_id = 'owner'");
+    await runtime.db.documents(async (tx) => { (await tx.doc(providerConnections, "owner", null)).connections[ref.provider]!.ciphertext = Buffer.alloc(32).toString("base64"); });
     expect(await runtime.providers.choices("owner")).toEqual([]);
   });
 

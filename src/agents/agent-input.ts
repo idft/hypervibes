@@ -27,5 +27,3 @@ export function chatMessage(value: string) {
   if (!message || message.length > 16_000) throw new AgentError("Message must contain 1–16,000 characters");
   return message;
 }
-/** Persistent storage identity: changing this format requires data migration. */
-export function harnessPrefix(id: string) { return `pi_${agentId(id).replaceAll("-", "")}_`; }

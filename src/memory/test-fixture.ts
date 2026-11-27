@@ -1,9 +1,9 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { drizzle } from "drizzle-orm/node-sqlite";
-import { migrate } from "drizzle-orm/node-sqlite/migrator";
+import { insertAgent } from "../db/agent-schema.js";
+import { putSubagentDefinition, putSubagentRun } from "../agents/subagent-documents.js";
+import { defaultWorkerTriggers } from "../agents/worker-triggers.js";
 import { openDatabase } from "../db/database.js";
 import { SharedDatabase } from "../db/shared-database.js";
 import { AgentError } from "../agents/agent-input.js";
@@ -14,16 +14,16 @@ import type { MemoryActor, MemoryAuthorization } from "./operations.js";
 export async function memoryFixture() {
   const directory = mkdtempSync(join(tmpdir(), "hv-memory-")), path = join(directory, "test.sqlite");
   const connection = openDatabase(path);
-  migrate(drizzle({ client: connection }), { migrationsFolder: fileURLToPath(new URL("../db/migrations/", import.meta.url)), migrationsTable: "hv_schema_migrations" });
   let db = new SharedDatabase(connection);
   let now = 3600_000 * 100;
-  await db.run("INSERT INTO hv_users(id,name,email) VALUES ('owner','Owner','owner@example.test')");
-  for (const id of ["agent", "other"]) await db.run("INSERT INTO hv_agents(id,user_id,name,creation_request_id,created_at,updated_at) VALUES (?,'owner',?,?,0,0)", id, id, id);
+  for (const id of ["agent","other"]) await db.documents(tx => insertAgent(tx,{id,userId: "owner",name: id,creationRequestId: id,state: "ready",enabled: true,conversationId: null,initialProvider: null,initialModelId: null,error: null,tradingAccountAddress: null,createdAt: 0,updatedAt: 0}));
   const conversations = new Map([["analyst", 1], ["reviewer", 3], ["foreign", 4]]);
   for (const [id, agent] of [["analyst", "agent"], ["reviewer", "agent"], ["foreign", "other"]]) {
-    await db.run(`INSERT INTO hv_subagents(id,agent_id,kind,name,instructions,provider,model_id,tools,created_at,updated_at) VALUES (?,?,'worker',?,'instructions','faux','faux','[]',0,0)`, id!, agent!, id!);
-    const config = { id: id!, agentId: agent!, kind: "worker" as const, name: id!, description: "", instructions: "Observe", provider: "faux", modelId: "faux-1", thinkingLevel: "", tools: [] as string[], templateOrigin: null, enabled: true, archived: false, delegatable: true, persistent: false, conversationId: null, schedule: "", delaySeconds: 30, nextRunAt: null, completion: "save" as const, timeoutSeconds: 900, createdAt: 0, updatedAt: 0 };
-    await db.run("INSERT INTO hv_subagent_runs(id,agent_id,subagent_id,request_id,source,task,config,status,conversation_id,created_at) VALUES (?,?,?,?,'schedule','Evaluate',?,'running',?,0)", `run-${id}`, agent!, id!, `request-${id}`, JSON.stringify(config), conversations.get(id!)!);
+    const config = { id: id!, agentId: agent!, kind: "worker" as const, name: id!, description: "", instructions: "Observe", provider: "faux", modelId: "faux-1", thinkingLevel: "", tools: [] as string[], triggers: {...defaultWorkerTriggers}, templateOrigin: null, enabled: true, archived: false, delegatable: true, persistent: false, conversationId: null, schedule: "", delaySeconds: 30, nextRunAt: null, completion: "save" as const, timeoutSeconds: 900, createdAt: 0, updatedAt: 0 };
+    await db.documents(async tx => {
+      await putSubagentDefinition(tx,config);
+      await putSubagentRun(tx,{id: `run-${id}`,agentId: agent!,subagentId: id!,requestId: `request-${id}`,parentRunId: null,childLabel: null,instrument: null,startHash: null,source: "schedule",task: "Evaluate",config,status: "running",phase: "executing",deadlineAt: null,deliveredAt: null,taskId: null,conversationId: conversations.get(id!)!,result: "",createdAt: 0,finishedAt: null,reportedAt: null});
+    });
   }
   const operator: MemoryActor = { agentId: "agent", userId: "owner", subagentId: null, runId: null, conversationId: null, toolTaskId: null };
   const actor = (id: string): MemoryActor => ({ ...operator, userId: null, subagentId: id, runId: `run-${id}`, conversationId: conversations.get(id)!, toolTaskId: 2 });

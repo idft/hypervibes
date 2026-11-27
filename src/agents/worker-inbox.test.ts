@@ -1,8 +1,9 @@
+import { readWorkerRequests, readWorkerSubscriptions } from "./subagent-documents.js";
+import { seedUsers } from "./document-test-fixtures.js";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { Harness } from "@earendil-works/pi-durable";
-import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,7 +30,7 @@ describe("event-driven worker inboxes", () => {
   const config = () => testConfig({ APP_SQLITE_PATH: join(directory, "app.sqlite") });
   const options = () => ({ models, model: { provider: "faux", modelId: "faux-1" }, accountFeedFactory: () => ({ close: async () => {} }), journalFeedFactory: () => ({ close: async () => {} }), journalHistoryFetcher: async () => [] });
   const createWorker = (patch: Partial<SubagentInput> = {}) => runtime.agents.subagents.create("owner", agentId, settings(patch), randomUUID());
-  const requests = () => runtime.database.all<{ id: string; subagent_id: string; run_id: string | null; payload: string; discarded_reason: string | null }>("SELECT id,subagent_id,run_id,payload,discarded_reason FROM hv_worker_requests WHERE agent_id=? ORDER BY created_at,id", agentId);
+  const requests = () => runtime.database.documents(async (tx) => (await readWorkerRequests(tx, agentId)).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)).map((row) => ({ id: row.id, subagent_id: row.subagentId, run_id: row.runId, payload: JSON.stringify(row.payload), discarded_reason: row.discardedReason })));
   const runs = async (id: string) => (await runtime.agents.subagents.detail("owner", agentId, id)).runs;
   const waitCompleted = async (id: string, total = 1) => {
     await vi.waitFor(async () => {
@@ -39,11 +40,11 @@ describe("event-driven worker inboxes", () => {
     });
     return (await runs(id))[0]!;
   };
-  const event = (sourceId: string, key: string, reason: "research" | "fill" = "research") => runtime.database.transaction((tx) => enqueueWorkerEvent(tx, agentId, key, { intent: reason === "fill" ? "account_event" : "evaluation", reason, task: `Inspect ${key}`, callerSubagentId: sourceId, callerRunId: null, researchRefs: reason === "research" ? ["m1"] : [] }));
+  const event = (sourceId: string, key: string, reason: "research" | "fill" = "research") => runtime.database.documents((tx) => enqueueWorkerEvent(tx, agentId, key, { intent: reason === "fill" ? "account_event" : "evaluation", reason, task: `Inspect ${key}`, callerSubagentId: sourceId, callerRunId: null, researchRefs: reason === "research" ? ["m1"] : [] }));
   beforeEach(async () => {
     directory = mkdtempSync(join(tmpdir(), "hv-inbox-")); faux = fauxProvider(); models = createModels(); models.setProvider(faux.provider);
     runtime = await createRuntime(config(), options());
-    await runtime.database.run("INSERT INTO hv_users(id,name,email) VALUES ('owner','Owner','owner@example.test')");
+    await seedUsers(runtime.database);
     agentId = (await runtime.agents.create("owner", "Desk", randomUUID(), address)).id;
     faux.setResponses(Array.from({ length: 40 }, () => fauxAssistantMessage("Inspected; no order necessary")));
     runtime.start(); await runtime.agents.subagents.tick();
@@ -115,18 +116,18 @@ describe("event-driven worker inboxes", () => {
   it("preserves subscription activation across unrelated edits and timestamps newly enabled triggers", async () => {
     const analyst = await createWorker();
     const trader = await createWorker({ triggers: inbox({ fills: true }) });
-    const activation = await runtime.database.get<{ activated_at: number }>("SELECT activated_at FROM hv_worker_subscriptions WHERE subagent_id=? AND event_type='fill'", trader.id);
-    const occurredAt = activation!.activated_at + 1;
+    const activation = await runtime.database.documents(async (tx) => (await readWorkerSubscriptions(tx, agentId)).find((row) => row.subagentId === trader.id && row.eventType === "fill"));
+    const occurredAt = activation!.activatedAt + 1;
     await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(occurredAt + 1));
     await runtime.agents.subagents.updateIdentity("owner", agentId, trader.id, "Renamed", "");
     await runtime.agents.subagents.updateSection("owner", agentId, trader.id, "triggers", { triggers: inbox({ fills: true, orderChanges: true, researchSources: [analyst.id] }) });
-    const emit = (key: string, reason: "fill" | "order_status", time: number) => runtime.database.transaction((tx) => enqueueWorkerEvent(tx, agentId, key, { intent: "account_event", reason, task: key, callerSubagentId: null, callerRunId: null, researchRefs: [] }, time));
+    const emit = (key: string, reason: "fill" | "order_status", time: number) => runtime.database.documents((tx) => enqueueWorkerEvent(tx, agentId, key, { intent: "account_event", reason, task: key, callerSubagentId: null, callerRunId: null, researchRefs: [] }, time));
     await emit("delayed-fill", "fill", occurredAt);
-    await emit("historic-fill", "fill", activation!.activated_at - 1);
+    await emit("historic-fill", "fill", activation!.activatedAt - 1);
     await emit("historic-order", "order_status", occurredAt);
     await emit("current-order", "order_status", Date.now());
     expect((await requests()).map((row) => JSON.parse(row.payload).task).sort()).toEqual(["current-order", "delayed-fill"]);
-    const unchanged = await runtime.database.get<{ activated_at: number }>("SELECT activated_at FROM hv_worker_subscriptions WHERE subagent_id=? AND event_type='fill'", trader.id);
+    const unchanged = await runtime.database.documents(async (tx) => (await readWorkerSubscriptions(tx, agentId)).find((row) => row.subagentId === trader.id && row.eventType === "fill"));
     expect(unchanged).toEqual(activation);
     await runtime.agents.subagents.updateSection("owner", agentId, trader.id, "triggers", { triggers: inbox() });
     await runtime.agents.subagents.updateSection("owner", agentId, trader.id, "triggers", { triggers: inbox({ fills: true }) });
@@ -137,15 +138,18 @@ describe("event-driven worker inboxes", () => {
   it("prioritizes account events and operator trades before limiting a large evaluation backlog", async () => {
     const analyst = await createWorker();
     const trader = await createWorker({ triggers: inbox({ researchSources: [analyst.id], fills: true }) });
-    await runtime.database.transaction(async (tx) => {
+    const tick = runtime.agents.subagents.tick.bind(runtime.agents.subagents);
+    const scheduler = vi.spyOn(runtime.agents.subagents, "tick").mockResolvedValue();
+    await runtime.database.documents(async (tx) => {
       for (let i = 0; i < 256; i++) await enqueueWorkerEvent(tx, agentId, `backlog:${i}`, { intent: "evaluation", reason: "research", task: `Evaluate ${i}`, callerSubagentId: analyst.id, callerRunId: null, researchRefs: [] });
     });
     await runtime.agents.subagents.delegate(agentId, trader.id, "Explicit operator request", "priority:operator", undefined, "operator_trade");
     await event(analyst.id, "priority:fill", "fill");
-    await runtime.agents.subagents.tick();
+    await tick();
     expect((await waitCompleted(trader.id)).task).toContain("priority:fill");
-    await runtime.agents.subagents.tick();
+    await tick();
     expect((await waitCompleted(trader.id, 2)).task).toContain("Explicit operator request");
+    scheduler.mockRestore();
   });
 
   it("fans research, fill and order-status events out independently to every opted-in worker", async () => {
@@ -248,9 +252,10 @@ describe("event-driven worker inboxes", () => {
     const analyst = await createWorker();
     const trader = await createWorker({ triggers: inbox({ researchSources: [analyst.id] }) });
     await event(analyst.id, "research:commit-gap");
-    const commit = SqliteStorage.prototype.commit;
-    const interrupted = vi.spyOn(SqliteStorage.prototype, "commit").mockImplementationOnce(async function (this: SqliteStorage, ...args) {
-      if (phase === "after") await commit.apply(this, args);
+    const storage = await runtime.database.agentStorage(agentId);
+    const commit = storage.commit.bind(storage);
+    const interrupted = vi.spyOn(storage, "commit").mockImplementationOnce(async (...args) => {
+      if (phase === "after") await commit(...args);
       throw new Error("Simulated interruption after app admission");
     });
     await runtime.agents.subagents.tick();
@@ -373,7 +378,7 @@ describe("event-driven worker inboxes", () => {
     expect(JSON.parse((await requests())[0]!.payload)).toMatchObject({ intent: "evaluation", researchRefs: ["m1"], callerRunId: publicationRun.id });
     await runtime.agents.subagents.tick();
     expect((await waitCompleted(trader.id)).task).toContain("research=m1");
-    await expect(runtime.database.transaction(async (tx) => { await enqueueWorkerEvent(tx, agentId, "research:rollback", { intent: "evaluation", reason: "research", task: "Do not commit", callerSubagentId: analyst.id, callerRunId: null, researchRefs: [] }); throw new Error("rollback"); })).rejects.toThrow("rollback");
+    await expect(runtime.database.documents(async (tx) => { await enqueueWorkerEvent(tx, agentId, "research:rollback", { intent: "evaluation", reason: "research", task: "Do not commit", callerSubagentId: analyst.id, callerRunId: null, researchRefs: [] }); throw new Error("rollback"); })).rejects.toThrow("rollback");
     expect(await requests()).toHaveLength(1);
   });
 
@@ -512,17 +517,16 @@ describe("event-driven worker inboxes", () => {
     expect((await waitCompleted(recipient.id)).task).toContain("research=m1");
   });
 
-  it("upgrades saved delegation selections without adding capabilities or changing instructions", async () => {
-    const caller = await createWorker({ tools: ["get_memory"], instructions: "Keep my custom instructions." });
-    await runtime.database.run("UPDATE hv_subagents SET tools=? WHERE id=?", JSON.stringify(["get_memory", "list_trader_targets", "request_trader_evaluation"]), caller.id);
+  it("preserves delegation tool selections and explicit deselections across reopen", async () => {
+    const caller = await createWorker({ tools: ["get_memory", "list_subagents", "delegate_subagent"], instructions: "Keep my custom instructions." });
     await runtime.close();
     runtime = await createRuntime(config(), options());
-    const upgraded = (await runtime.agents.subagents.detail("owner", agentId, caller.id)).definition;
-    expect(upgraded.tools).toEqual(["get_memory", "list_subagents", "delegate_subagent"]);
-    expect(upgraded.instructions).toBe(caller.instructions);
+    const restored = (await runtime.agents.subagents.detail("owner", agentId, caller.id)).definition;
+    expect(restored.tools).toEqual(caller.tools);
+    expect(restored.instructions).toBe(caller.instructions);
     const recipient = await createWorker({ triggers: inbox({ workerDelegates: [caller.id] }) });
     faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("delegate_subagent", { subagent_id: recipient.id, task: "Use the upgraded tool" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("delegate_subagent", { subagent_id: recipient.id, task: "Use the selected tool" }), { stopReason: "toolUse" }),
       ...Array.from({ length: 12 }, () => fauxAssistantMessage("Done")),
     ]);
     await runtime.agents.subagents.start(); runtime.start();

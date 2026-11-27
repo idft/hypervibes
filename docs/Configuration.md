@@ -10,7 +10,7 @@ Restart the app after changing settings.
 
 ## Files and directories
 
-| OS | `hypervibes.sqlite` directory | `config.json` directory | Disposable cache directory |
+| OS | `hypervibes-documents.sqlite` directory | `config.json` directory | Disposable cache directory |
 | --- | --- | --- | --- |
 | Linux | `~/.local/share/hypervibes/` | `~/.config/hypervibes/` | `~/.cache/hypervibes/` |
 | macOS | `~/Library/Application Support/HyperVibes/` | Same as database | `~/Library/Caches/HyperVibes/` |
@@ -24,6 +24,10 @@ values replace the respective base directories. On Windows, missing or relative
 `APP_SQLITE_PATH` overrides the database filename; `APP_CACHE_DIR` overrides
 the cache directory. There is no environment variable for a custom config filename.
 For container paths and backups, see [Installation](Installation.md#containers).
+
+This document-based version needs a fresh database. It does not migrate or
+import the previous SQL database. Keep your old database and secrets backed up
+separately, and remove or change old `APP_SQLITE_PATH` overrides before setup.
 
 ## Config file
 

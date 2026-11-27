@@ -1,3 +1,4 @@
+import { seedUsers } from "./document-test-fixtures.js";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
@@ -6,7 +7,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { hvUsers } from "../db/auth-schema.js";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
 
@@ -25,7 +25,7 @@ describe("agent bridge gateway access", () => {
     directory = mkdtempSync(join(tmpdir(), "hv-agent-bridge-"));
     faux = fauxProvider();
     runtime = await createRuntime(config(), options());
-    await runtime.db.insert(hvUsers).values({ id: "owner", name: "Owner", email: "owner@example.test" }).run();
+    await seedUsers(runtime.database, [{ id: "owner", name: "Owner", email: "owner@example.test" }]);
   });
   afterEach(async () => {
     vi.restoreAllMocks();

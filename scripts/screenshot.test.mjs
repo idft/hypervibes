@@ -302,7 +302,7 @@ test("CLI defaults, help, screen selection, and output validation", { timeout },
 test("pre-resolution boundaries replace JS and TS imports before runtime code can load", { timeout }, () => {
   const plugin = screenshotBoundariesPlugin();
   const importer = resolve(repository, "src/components/dashboard-chat.tsx");
-  for (const name of ["agents", "subagents", "indicators", "auth-client", "risk"]) {
+  for (const name of ["agents", "subagents", "indicators", "auth-client", "risk", "notifications"]) {
     for (const extension of ["js", "ts"]) {
       assert.equal(plugin.resolveId(`../web/${name}.${extension}`, importer), resolve(repository, "src/screenshot/screenshot-boundaries.ts"));
       assert.equal(plugin.resolveId(resolve(repository, `src/web/${name}.${extension}`), importer), resolve(repository, "src/screenshot/screenshot-boundaries.ts"));
@@ -317,6 +317,7 @@ test("pre-resolution boundaries replace JS and TS imports before runtime code ca
   assert.throws(() => plugin.resolveId("../hyperliquid/agent-dashboard.js", importer), /backend-only/);
   assert.equal(plugin.resolveId("../web/random-uuid.js", importer), null);
   assert.equal(plugin.resolveId("../web/risk-queries.js", importer), null);
+  assert.equal(plugin.resolveId("../web/notification-queries.js", importer), null);
   for (const specifier of ["node:sqlite", "fs", "node:http", "@tanstack/react-start", "@earendil-works/pi-durable", "@nktkas/hyperliquid", "better-auth/react", "../runtime.js", "../main.js", "../db/database.js", "../web/app.js", "../hyperliquid/service.js", "../agents/agent-service.js"]) {
     assert.throws(() => plugin.resolveId(specifier, importer), /rejects/);
   }

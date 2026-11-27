@@ -1,29 +1,68 @@
-import { sql } from "drizzle-orm";
-import { check, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
-import { hvUsers } from "./auth-schema.js";
+import { defineDoc, defineDocFamily, type Tx } from "@earendil-works/pi-durable";
+import { copyDocumentValue } from "./document-value.js";
 
-export const hvAgents = sqliteTable("hv_agents", {
-  id: text("id").primaryKey(),
-  userId: text("user_id").notNull().references(() => hvUsers.id, { onDelete: "restrict" }),
-  name: text("name").notNull(),
-  creationRequestId: text("creation_request_id").notNull(),
-  state: text("state", { enum: ["provisioning", "ready", "failed", "stopping", "stopped"] }).notNull().default("provisioning"),
-  enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
-  conversationId: integer("conversation_id"),
-  /** Creation intent only; current selection is owned by Durable's pi.agent. */
-  initialProvider: text("initial_provider"),
-  initialModelId: text("initial_model_id"),
-  error: text("error"),
-  /** Required for new agents by AgentService; nullable only for legacy development rows. */
-  tradingAccountAddress: text("trading_account_address"),
-  createdAt: integer("created_at").notNull(),
-  updatedAt: integer("updated_at").notNull(),
-}, (table) => [
-  index("hv_agents_owner_idx").on(table.userId),
-  uniqueIndex("hv_agents_creation_request_idx").on(table.userId, table.creationRequestId),
-  uniqueIndex("hv_agents_trading_account_idx").on(table.tradingAccountAddress),
-  check("hv_agents_name_check", sql`length(trim(${table.name})) BETWEEN 1 AND 80`),
-  check("hv_agents_state_check", sql`${table.state} IN ('provisioning', 'ready', 'failed', 'stopping', 'stopped')`),
-]);
-
-export type AgentRow = typeof hvAgents.$inferSelect;
+export type AgentRow = {
+  id: string; userId: string; name: string; creationRequestId: string;
+  state: "provisioning" | "ready" | "failed" | "stopping" | "stopped";
+  enabled: boolean; conversationId: number | null;
+  initialProvider: string | null; initialModelId: string | null; error: string | null;
+  tradingAccountAddress: string | null; createdAt: number; updatedAt: number;
+};
+export const AgentDoc = defineDocFamily<{ row: AgentRow | null }, null>({
+  kind: "hv.agent", version: 1, family: true, scope: "session",
+  initial: () => ({ row: null }), checkpointWhen: () => true,
+});
+export const AgentIndex = defineDoc<{ ids: string[]; owners: Record<string, string[]>; requests: Record<string, string>; accounts: Record<string, string> }>({
+  kind: "hv.agent-index", version: 1, scope: "session",
+  initial: () => ({ ids: [], owners: {}, requests: {}, accounts: {} }), checkpointWhen: () => true,
+});
+export async function getAgent(tx: Tx, id: string): Promise<AgentRow | undefined> {
+  if (!(await tx.doc(AgentIndex)).ids.includes(id)) return undefined;
+  const row = (await tx.doc(AgentDoc, id, null)).row;
+  return row ? copyDocumentValue(row) : undefined;
+}
+export async function listAgents(tx: Tx, userId?: string): Promise<AgentRow[]> {
+  const index = await tx.doc(AgentIndex);
+  const ids = userId === undefined ? index.ids : index.owners[userId] ?? [];
+  const rows = await Promise.all(ids.map((id) => getAgent(tx, id)));
+  return rows.filter((row): row is AgentRow => row !== undefined).sort((a, b) => b.createdAt - a.createdAt);
+}
+type AgentUpdate = Partial<Omit<AgentRow, "id" | "userId" | "creationRequestId" | "createdAt">>;
+export async function updateAgent(tx: Tx, id: string, patch: AgentUpdate) {
+  const index = await tx.doc(AgentIndex);
+  if (!index.ids.includes(id)) return;
+  const doc = await tx.doc(AgentDoc, id, null);
+  if (!doc.row) throw new Error("Agent index points to an absent record");
+  const account = patch.tradingAccountAddress;
+  if (account !== undefined && account !== doc.row.tradingAccountAddress) {
+    if (account && index.accounts[account] && index.accounts[account] !== id) throw new Error("Trading account already assigned");
+    if (doc.row.tradingAccountAddress) delete index.accounts[doc.row.tradingAccountAddress];
+    if (account) index.accounts[account] = id;
+  }
+  Object.assign(doc.row, patch);
+}
+export async function insertAgent(tx: Tx, row: AgentRow): Promise<AgentRow> {
+  const index = await tx.doc(AgentIndex);
+  const key = JSON.stringify([row.userId, row.creationRequestId]);
+  const previous = index.requests[key];
+  if (previous) return (await getAgent(tx, previous))!;
+  if (index.ids.includes(row.id)) throw new Error("Agent ID already exists");
+  if (row.tradingAccountAddress && index.accounts[row.tradingAccountAddress]) throw new Error("Trading account already assigned");
+  (await tx.doc(AgentDoc, row.id, null)).row = row;
+  index.ids.push(row.id);
+  if (!index.owners[row.userId]) index.owners[row.userId] = [];
+  index.owners[row.userId]!.push(row.id);
+  index.requests[key] = row.id;
+  if (row.tradingAccountAddress) index.accounts[row.tradingAccountAddress] = row.id;
+  return row;
+}
+export async function deleteAgent(tx: Tx, id: string) {
+  const row = await getAgent(tx, id);
+  if (!row) return;
+  const index = await tx.doc(AgentIndex);
+  index.ids = index.ids.filter((key) => key !== id);
+  index.owners[row.userId] = (index.owners[row.userId] ?? []).filter((key) => key !== id);
+  delete index.requests[JSON.stringify([row.userId, row.creationRequestId])];
+  if (row.tradingAccountAddress) delete index.accounts[row.tradingAccountAddress];
+  await tx.retireDoc(AgentDoc, id);
+}

@@ -1,87 +1,118 @@
-import { and, eq } from "drizzle-orm";
+import { defineDocFamily, type Tx } from "@earendil-works/pi-durable";
 import { createHash } from "node:crypto";
 import { AgentError } from "../agents/agent-input.js";
 import type { EncryptionKeySetting } from "../config.js";
-import { hvGateways, type GatewayRow, type GatewayType } from "../db/gateway-schema.js";
+import { getAgent } from "../db/agent-schema.js";
+import { GATEWAY_TYPES, type GatewayRow, type GatewayType } from "../db/gateway-schema.js";
 import type { ApplicationDatabase } from "../db/shared-database.js";
 import { decryptSecret, encryptSecret } from "../hyperliquid/crypto.js";
 
-/** Render-safe projection for settings and API responses; never contains token material. */
+type StoredGateway = Omit<GatewayRow, "botTokenCiphertext"> & { botTokenCiphertext: string };
+const GatewayDoc = defineDocFamily<{ row: StoredGateway | null }, null>({
+  kind: "hv.gateway", version: 1, family: true, scope: "session",
+  initial: () => ({ row: null }), checkpointWhen: () => true,
+});
+const GatewayIndex = defineDocFamily<{ agentIds: string[] }, null>({
+  kind: "hv.gateway-index", version: 1, family: true, scope: "session",
+  initial: () => ({ agentIds: [] }), checkpointWhen: () => true,
+});
+const GatewayToken = defineDocFamily<{ owner: string | null }, null>({
+  kind: "hv.gateway-token", version: 1, family: true, scope: "session",
+  initial: () => ({ owner: null }), checkpointWhen: () => true,
+});
+const gatewayKey = (agentId: string, type: GatewayType) => JSON.stringify([agentId, type]);
+
+/** Render-safe projection; never contains token material. */
 export interface GatewayStatus {
   hasToken: boolean;
   connected: boolean;
   botUsername: string | null;
   chatId: number | null;
   chatUsername: string | null;
-  /** The endpoint's last fatal error, such as a revoked token; absent while healthy. */
   error?: string;
 }
 
-/** Deterministic token fingerprint backing the cross-Agent uniqueness constraint. */
 export function hashBotToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
 
+export async function getGatewayInTx(tx: Tx, agentId: string, type: GatewayType): Promise<GatewayRow | undefined> {
+  const row = (await tx.doc(GatewayDoc, gatewayKey(agentId, type), null)).row;
+  return row ? { ...row, botTokenCiphertext: Buffer.from(row.botTokenCiphertext, "base64") } : undefined;
+}
+
+export async function getTelegramGateway(tx: Tx, agentId: string): Promise<GatewayRow | undefined> {
+  return getGatewayInTx(tx, agentId, "telegram");
+}
+
 export async function getGateway(db: ApplicationDatabase, agentId: string, type: GatewayType): Promise<GatewayRow | undefined> {
-  return db.select().from(hvGateways).where(and(eq(hvGateways.agentId, agentId), eq(hvGateways.type, type))).get();
+  return db.documents((tx) => getGatewayInTx(tx, agentId, type));
 }
 
 /** Every configured gateway of one type; token presence means the endpoint should run. */
 export async function listGateways(db: ApplicationDatabase, type: GatewayType): Promise<GatewayRow[]> {
-  return db.select().from(hvGateways).where(eq(hvGateways.type, type)).all();
+  return db.documents(async (tx) => {
+    const index = await tx.doc(GatewayIndex, type, null);
+    const rows = await Promise.all(index.agentIds.map((id) => getGatewayInTx(tx, id, type)));
+    return rows.filter((row): row is GatewayRow => row !== undefined);
+  });
 }
 
-/** The bot token of one configured gateway; undefined when the encryption key is missing or changed. */
 export function decryptGatewayToken(key: EncryptionKeySetting | undefined, row: GatewayRow): string | undefined {
   if (!key || row.keyId !== key.id) return undefined;
   try { return decryptSecret(key, row.botTokenCiphertext); }
   catch { return undefined; }
 }
 
-function uniqueTokenViolation(error: unknown): boolean {
-  let current: unknown = error;
-  for (let depth = 0; current !== null && typeof current === "object" && depth < 5; depth++) {
-    const message = (current as { message?: unknown }).message;
-    if (typeof message === "string" && message.includes("UNIQUE constraint failed") && message.includes("bot_token_hash")) return true;
-    current = (current as { cause?: unknown }).cause;
-  }
-  return false;
-}
-
-/** Stores a newly validated bot token; the token hash stops two Agents sharing one bot. */
+/** The token claim and gateway commit together; no two Agents can share a bot. */
 export async function saveGatewayToken(db: ApplicationDatabase, key: EncryptionKeySetting, agentId: string, type: GatewayType, token: string, botUsername: string): Promise<void> {
-  const values = {
-    botTokenCiphertext: Buffer.from(encryptSecret(key, token)),
-    botTokenHash: hashBotToken(token),
-    keyId: key.id,
-    botUsername,
-    updatedAt: Date.now(),
-  };
-  try {
-    await db.insert(hvGateways).values({ agentId, type, ...values }).run();
-  } catch (error) {
-    if (uniqueTokenViolation(error)) throw new AgentError("This bot is already linked to another Agent.", 409);
-    throw error;
-  }
+  const botTokenHash = hashBotToken(token);
+  const botTokenCiphertext = Buffer.from(encryptSecret(key, token)).toString("base64");
+  await db.documents(async (tx) => {
+    if (!await getAgent(tx, agentId)) throw new AgentError("Agent not found.", 404);
+    const owner = gatewayKey(agentId, type);
+    const claim = await tx.doc(GatewayToken, botTokenHash, null);
+    if (claim.owner !== null) throw new AgentError("This bot is already linked to another Agent.", 409);
+    const doc = await tx.doc(GatewayDoc, owner, null);
+    if (doc.row) throw new AgentError("A gateway is already configured for this Agent.", 409);
+    doc.row = { agentId, type, botTokenCiphertext, botTokenHash, keyId: key.id, botUsername, chatId: null, chatUsername: null, updatedAt: Date.now() };
+    claim.owner = owner;
+    (await tx.doc(GatewayIndex, type, null)).agentIds.push(agentId);
+  });
 }
 
-/** Persists the chat that completed the link flow; false when no gateway row exists. */
 export async function bindGatewayChat(db: ApplicationDatabase, agentId: string, type: GatewayType, chatId: number, chatUsername: string | undefined): Promise<boolean> {
-  const row = await getGateway(db, agentId, type);
-  if (!row) return false;
-  await db.update(hvGateways).set({ chatId, chatUsername, updatedAt: Date.now() }).where(and(eq(hvGateways.agentId, agentId), eq(hvGateways.type, type))).run();
+  return db.documents(async (tx) => {
+    const doc = await tx.doc(GatewayDoc, gatewayKey(agentId, type), null);
+    if (!doc.row) return false;
+    doc.row.chatId = chatId;
+    // An omitted username must not erase the previous username.
+    if (chatUsername !== undefined) doc.row.chatUsername = chatUsername;
+    doc.row.updatedAt = Date.now();
+    return true;
+  });
+}
+
+async function deleteGatewayInTx(tx: Tx, agentId: string, type: GatewayType): Promise<boolean> {
+  const owner = gatewayKey(agentId, type);
+  const doc = await tx.doc(GatewayDoc, owner, null);
+  if (!doc.row) return false;
+  await tx.retireDoc(GatewayToken, doc.row.botTokenHash);
+  const index = await tx.doc(GatewayIndex, type, null);
+  index.agentIds = index.agentIds.filter((id) => id !== agentId);
+  await tx.retireDoc(GatewayDoc, owner);
   return true;
 }
 
-/** Removes the bot token and binding; false when no gateway row exists. */
 export async function deleteGateway(db: ApplicationDatabase, agentId: string, type: GatewayType): Promise<boolean> {
-  const row = await getGateway(db, agentId, type);
-  if (!row) return false;
-  await db.delete(hvGateways).where(and(eq(hvGateways.agentId, agentId), eq(hvGateways.type, type))).run();
-  return true;
+  return db.documents((tx) => deleteGatewayInTx(tx, agentId, type));
 }
 
-/** Status view of a gateway row, extended with an optional runtime endpoint error. */
+/** Called by Agent deletion inside the same application commit. */
+export async function deleteAgentGateways(tx: Tx, agentId: string): Promise<void> {
+  for (const type of GATEWAY_TYPES) await deleteGatewayInTx(tx, agentId, type);
+}
+
 export function gatewayStatus(row: GatewayRow | undefined, error?: string): GatewayStatus {
   if (!row) return { hasToken: false, connected: false, botUsername: null, chatId: null, chatUsername: null };
   return { hasToken: true, connected: row.chatId !== null, botUsername: row.botUsername, chatId: row.chatId, chatUsername: row.chatUsername, ...(error ? { error } : {}) };

@@ -1,3 +1,4 @@
+import { memoryDocuments } from "./documents.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import { MemoryDetailSchema, MemoryListSchema, TradingContextSchema } from "./tool-schemas.js";
@@ -55,7 +56,7 @@ describe("research freshness and replacement lifecycle", () => {
     const { memory } = f.services();
     await memory.publishResearch(f.analyst, "original", researchInput(f.now));
     // Disposable fixture only: simulate a malformed legacy record, not a new publication.
-    await f.db.run("UPDATE hv_memories SET evidence_as_of=? WHERE agent_id='agent' AND number=1", f.now - 1);
+    await f.db.documents(async tx => { (await tx.doc(memoryDocuments,"agent",null)).publications[0]!.evidence_as_of = f.now-1; });
     expect(await memory.get("agent", "m1")).toMatchObject({ status: "invalid_evidence" });
     expect((await memory.list("agent", { status: "invalid_evidence" })).items[0]).toMatchObject({ ref: "m1", status: "invalid_evidence" });
     expect(await memory.tradingContext("agent", "BTC", researchRequirement)).toMatchObject({ requirements: [{ ref: "m1", status: "invalid_evidence", consumerStatus: "invalid_evidence", summary: null }] });
@@ -93,7 +94,7 @@ describe("research freshness and replacement lifecycle", () => {
     await memory.publishResearch(f.analyst, "original", researchInput(boundary));
     f.now += 3600_000;
     await expect(memory.publishResearch(f.analyst, "invalid", researchInput(boundary + offset, { links: [{ ref: "m1", relation }] }))).rejects.toThrow(message);
-    expect(await f.db.get("SELECT count(*) AS total FROM hv_memory_operations")).toMatchObject({ total: 1 });
+    expect(await f.db.documents(async tx => ({total: Object.keys((await tx.doc(memoryDocuments,"agent",null)).operations).length}))).toMatchObject({ total: 1 });
     expect(await memory.get("agent", "m1")).toMatchObject({ correctedBy: null, supersededBy: null });
     expect(await memory.publishResearch(f.analyst, "next", researchInput(f.now))).toMatchObject({ ref: "m2" });
   });
@@ -127,7 +128,7 @@ describe("research freshness and replacement lifecycle", () => {
     expect(page.items).toHaveLength(1);
     expect(page.items[0]).toMatchObject({ ref: "m1", status: "fresh", correctedBy: "m3", supersededBy: "m4" });
     expect(await memory.tradingContext("agent", "BTC", researchRequirement)).toMatchObject({ requirements: [{ ref: "m4", status: "fresh", consumerStatus: "fresh", correctedBy: null, supersededBy: null }] });
-    await f.db.run("UPDATE hv_memories SET retracted_at=?,retraction_reason='Withdrawn' WHERE agent_id='agent' AND number=4", f.now);
+    await f.db.documents(async tx => { const row = (await tx.doc(memoryDocuments,"agent",null)).publications.find(row => row.number === 4)!; row.retracted_at = f.now; row.retraction_reason = "Withdrawn"; });
     expect(await memory.get("agent", "m1")).toMatchObject({ supersededBy: "m4" });
     expect(await memory.tradingContext("agent", "BTC", researchRequirement)).toMatchObject({ requirements: [{ ref: "m4", status: "retracted", consumerStatus: "retracted", summary: null }] });
   });

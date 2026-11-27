@@ -9,6 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import type { SubagentRun } from "../db/subagent-schema.js";
 import { testConfig } from "../test-config.js";
+import { seedUsers, patchRun } from "./document-test-fixtures.js";
+import { readSubagentRuns, readWorkerRequests } from "./subagent-documents.js";
 import { researchInput } from "../memory/test-fixture.js";
 import type { SubagentInput } from "./subagent-input.js";
 import { defaultWorkerTriggers } from "./worker-triggers.js";
@@ -61,7 +63,7 @@ describe("durable background task groups with faux models", () => {
     directory = mkdtempSync(join(tmpdir(), "hv-background-"));
     faux = fauxProvider(); models = createModels(); models.setProvider(faux.provider);
     runtime = await createRuntime(config(), options());
-    await runtime.database.run("INSERT INTO hv_users(id,name,email) VALUES ('owner','Owner','owner@example.test')");
+    await seedUsers(runtime.database);
     agentId = (await runtime.agents.create("owner", "Desk", randomUUID(), `0x${"a".repeat(40)}`)).id;
     runtime.start(); await runtime.agents.subagents.tick();
   });
@@ -123,10 +125,10 @@ describe("durable background task groups with faux models", () => {
     for (const child of group) expect(summaries[0]).toContain(child.id);
     await vi.waitFor(async () => expect((await runtime.agents.chat("owner", agentId)).messages.filter((message) => message.text.startsWith(`[Subagent ${analyst.name};`))).toHaveLength(1));
     await vi.waitFor(async () => {
-      const requests = await runtime.database.all<{ run_id: string | null; payload: string }>("SELECT run_id,payload FROM hv_worker_requests WHERE subagent_id=?", trader.id);
+      const requests = await runtime.database.documents(async (tx) => (await readWorkerRequests(tx, agentId)).filter((request) => request.subagentId === trader.id));
       expect(requests).toHaveLength(3);
-      expect(requests.every((request) => request.run_id !== null)).toBe(true);
-      expect(requests.flatMap((request) => (JSON.parse(request.payload) as { researchRefs: string[] }).researchRefs).sort()).toEqual(publications.map((memory) => memory.ref).sort());
+      expect(requests.every((request) => request.runId !== null)).toBe(true);
+      expect(requests.flatMap((request) => request.payload.researchRefs).sort()).toEqual(publications.map((memory) => memory.ref).sort());
     }, { timeout: 10000 });
     expect((await runtime.agents.subagents.detail("owner", agentId, analyst.id)).runs.map((run) => run.id)).toEqual([parent.id]);
     const parentDetail = await runtime.agents.subagents.runDetail("owner", agentId, analyst.id, parent.id);
@@ -146,8 +148,8 @@ describe("durable background task groups with faux models", () => {
       const assignment = userTexts(request.messages)[0] ?? "";
       if (assignment.startsWith("CHILD")) {
         entered++;
-        const occupied = await runtime.database.get<{ total: number }>("SELECT count(*) AS total FROM hv_subagent_runs WHERE agent_id=? AND phase='executing' AND status IN ('queued','running')", agentId);
-        peak = Math.max(peak, occupied!.total);
+        const occupied = await runtime.database.documents(async (tx) => (await readSubagentRuns(tx, agentId)).filter((run) => run.phase === "executing" && ["queued", "running"].includes(run.status)).length);
+        peak = Math.max(peak, occupied);
         await execution.wait(options?.signal);
         return fauxAssistantMessage("Child complete");
       }
@@ -163,12 +165,12 @@ describe("durable background task groups with faux models", () => {
     await vi.waitFor(() => expect(faux.state.callCount).toBe(4));
     admission.release();
     await vi.waitFor(async () => {
-      expect(await runtime.database.all("SELECT id FROM hv_subagent_runs WHERE agent_id=? AND parent_run_id IS NOT NULL", agentId)).toHaveLength(8);
+      expect(await runtime.database.documents(async (tx) => (await readSubagentRuns(tx, agentId)).filter((run) => run.parentRunId !== null))).toHaveLength(8);
       expect(entered).toBe(4);
       for (const parent of parents) expect(await read(parent.id)).toMatchObject({ status: "running", phase: "waiting" });
     }, { timeout: 10000 });
     expect(peak).toBe(4);
-    expect(await runtime.database.all("SELECT id FROM hv_subagent_runs WHERE agent_id=? AND phase='queued'", agentId)).toHaveLength(4);
+    expect(await runtime.database.documents(async (tx) => (await readSubagentRuns(tx, agentId)).filter((run) => run.phase === "queued"))).toHaveLength(4);
     const first = parents[0]!;
     await expect(runtime.agents.subagents.run("owner", agentId, first.subagentId, "Overlap", randomUUID())).rejects.toMatchObject({ status: 409 });
     execution.release();
@@ -291,7 +293,7 @@ describe("durable background task groups with faux models", () => {
     // Pause the application scheduler before committing the crash-boundary
     // intent. No tick or stop API can record Durable's abort before reopen.
     await runtime.agents.subagents.drain();
-    await runtime.database.run("UPDATE hv_subagent_runs SET phase='settled' WHERE id=?", target === "parent" ? parent.id : child.id);
+    await patchRun(runtime.database, target === "parent" ? parent.id : child.id, { phase: "settled" });
     await expect(runtime.agents.execution.memories.publishResearch({ agentId, userId: null, subagentId: definition.id, runId: child.id, conversationId: child.conversationId, toolTaskId: 999999 }, "after-stop", researchInput(evidenceAsOf))).rejects.toMatchObject({ status: 409 });
     const calls = faux.state.callCount;
     await reopen(); expect(faux.state.callCount).toBe(calls);

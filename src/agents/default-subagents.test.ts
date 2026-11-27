@@ -4,8 +4,9 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { hvUsers } from "../db/auth-schema.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { putAuthRecord } from "../db/auth-schema.js";
+import * as workerDocuments from "./subagent-documents.js";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
 
@@ -22,9 +23,12 @@ describe("bundled default sub-agent import", () => {
   beforeEach(async () => {
     directory = mkdtempSync(join(tmpdir(), "hv-default-subagents-"));
     runtime = await createRuntime(config(), options);
-    await runtime.db.insert(hvUsers).values([{ id: "owner", name: "Owner", email: "owner@example.test" }, { id: "other", name: "Other", email: "other@example.test" }]).run();
+    await runtime.database.documents(async (tx) => {
+      for (const id of ["owner", "other"]) await putAuthRecord(tx, "hvUsers", { id, name: id, email: `${id}@example.test`, emailVerified: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    });
   });
   afterEach(async () => {
+    vi.restoreAllMocks();
     await runtime.close();
     rmSync(directory, { recursive: true, force: true });
   });
@@ -53,8 +57,8 @@ describe("bundled default sub-agent import", () => {
       expect(worker.templateOrigin?.hash).toHaveLength(64);
     }
     expect(await runtime.agents.risk.get(agent.id)).toMatchObject({ tradingEnabled: false });
-    expect(await runtime.database.all("SELECT * FROM hv_worker_subscriptions WHERE subagent_id=?", trader.id)).toEqual([]);
-    expect(await runtime.database.all("SELECT id FROM hv_subagent_runs WHERE agent_id=?", agent.id)).toEqual([]);
+    expect(await runtime.database.documents(async (tx) => (await workerDocuments.readWorkerSubscriptions(tx, agent.id)).filter((row) => row.subagentId === trader.id))).toEqual([]);
+    expect(await runtime.database.documents((tx) => workerDocuments.readSubagentRuns(tx, agent.id))).toEqual([]);
     expect((await runtime.agents.chat("owner", agent.id)).messages).toEqual([]);
   });
 
@@ -111,13 +115,17 @@ describe("bundled default sub-agent import", () => {
     const workers = await runtime.agents.subagents.list("owner", agent.id);
     const trader = workers.find((row) => row.templateOrigin?.id === "basic-trading")!;
     await runtime.agents.subagents.updateSection("owner", agent.id, trader.id, "enabled", { enabled: true });
-    const subscriptions = await runtime.database.all<{ event_type: string; source_id: string }>("SELECT event_type,source_id FROM hv_worker_subscriptions WHERE subagent_id=?", trader.id);
-    expect(subscriptions).toEqual(expect.arrayContaining([{ event_type: "research", source_id: trader.triggers.researchSources[0] }, { event_type: "fill", source_id: "" }, { event_type: "order_status", source_id: "" }]));
+    const subscriptions = await runtime.database.documents(async (tx) => (await workerDocuments.readWorkerSubscriptions(tx, agent.id)).filter((row) => row.subagentId === trader.id).map((row) => ({ eventType: row.eventType, sourceId: row.sourceId })));
+    expect(subscriptions).toEqual(expect.arrayContaining([{ eventType: "research", sourceId: trader.triggers.researchSources[0] }, { eventType: "fill", sourceId: "" }, { eventType: "order_status", sourceId: "" }]));
   });
 
   it("rolls back every worker on import failure and the Agent on creation failure", async () => {
     const agent = await create();
-    await runtime.database.exec("CREATE TRIGGER reject_reviewer BEFORE INSERT ON hv_subagents WHEN NEW.name='Daily Reviewer' BEGIN SELECT RAISE(ABORT, 'test import failure'); END");
+    const put = workerDocuments.putSubagentDefinition;
+    vi.spyOn(workerDocuments, "putSubagentDefinition").mockImplementation(async (tx, row) => {
+      if (row.name === "Daily Reviewer") throw new Error("test import failure");
+      await put(tx, row);
+    });
     await expect(runtime.agents.subagents.importDefaults("owner", agent.id, randomUUID())).rejects.toThrow();
     expect(await runtime.agents.subagents.list("owner", agent.id)).toHaveLength(1);
     await expect(runtime.agents.create("owner", "Fail", randomUUID(), `0x${"c".repeat(40)}`, model, true)).rejects.toThrow();

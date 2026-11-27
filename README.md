@@ -59,7 +59,7 @@ and remote access.
 
 ## Configuration
 
-HyperVibes keeps its SQLite database (`hypervibes.sqlite`) and secrets file
+HyperVibes keeps its document database (`hypervibes-documents.sqlite`) and secrets file
 (`config.json`) outside the project:
 
 | OS | Database directory | Config directory |
@@ -70,6 +70,10 @@ HyperVibes keeps its SQLite database (`hypervibes.sqlite`) and secrets file
 
 Linux respects `XDG_DATA_HOME` and `XDG_CONFIG_HOME` when set to absolute paths.
 Back up both files together; losing the encryption key prevents recovery of stored credentials.
+
+This document-based version requires a fresh database. It does not migrate or
+import the previous SQL database. Preserve your old data and secrets separately;
+do not reuse an old `APP_SQLITE_PATH` override.
 
 See [Configuration](docs/Configuration.md) for all file settings, environment
 variables, and path overrides.

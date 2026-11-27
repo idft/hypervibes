@@ -1,30 +1,21 @@
-import { mkdirSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { NodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
 
-/** Owns a fresh-app SQLite connection; does not create domain or Durable tables. */
-export function openDatabase(path: string): DatabaseSync {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const database = new DatabaseSync(path);
+/**
+ * Open Pi's native queued adapter without changing SQLite's durability defaults.
+ * Official Node builds use SQLite DEFAULT_SYNCHRONOUS=2 (FULL). Fresh profiles
+ * use the default rollback journal, not WAL. Do not use openNodeSqliteDatabase:
+ * that helper changes synchronous to NORMAL. Domain access uses documents only.
+ */
+export async function openDatabase(path: string): Promise<NodeSqliteDatabase> {
+  if (path !== ":memory:") await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const connection = new DatabaseSync(path, { timeout: 5_000, enableForeignKeyConstraints: true });
   try {
-    // Set pointer-map support only for fresh profiles. Existing NONE profiles
-    // require an explicitly planned VACUUM conversion, never a startup rebuild.
-    const schema = database.prepare("SELECT count(*) AS total FROM sqlite_schema WHERE type='table'").get();
-    if (schema?.total === 0) database.exec("PRAGMA auto_vacuum = INCREMENTAL");
-    // Connection-local settings must also be applied to any future connections.
-    database.exec("PRAGMA busy_timeout = 5000");
-    const mode = database.prepare("PRAGMA journal_mode = WAL").get();
-    if (mode?.journal_mode !== "wal") {
-      throw new Error("The application database requires file-backed SQLite WAL mode");
-    }
-    database.exec(`
-      PRAGMA synchronous = FULL;
-      PRAGMA foreign_keys = ON;
-      PRAGMA wal_autocheckpoint = 1000;
-    `);
-    return database;
+    return new NodeSqliteDatabase(connection);
   } catch (error) {
-    database.close();
+    connection.close();
     throw error;
   }
 }

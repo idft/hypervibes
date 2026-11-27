@@ -1,3 +1,7 @@
+import { memoryDocuments } from "./documents.js";
+import { artifactDocuments } from "../research/artifacts.js";
+import { updateAgent } from "../db/agent-schema.js";
+import { readSubagentRuns, putSubagentRun, readSubagentDefinitions, putSubagentDefinition } from "../agents/subagent-documents.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ArtifactService } from "../research/artifacts.js";
 import { memoryFixture, researchInput, researchRequirement } from "./test-fixture.js";
@@ -34,19 +38,19 @@ describe("immutable Agent-scoped memories", () => {
     const artifacts = new ArtifactService(f.db);
     const foreign = await artifacts.create("other", "foreign", { title: "Other", mediaType: "text/plain", content: "Evidence" });
     await expect(memory.publishResearch(f.analyst, "bad-artifact", researchInput(f.now, { artifactIds: [foreign.id] }))).rejects.toThrow("Artifact");
-    expect(await f.db.get("SELECT count(*) AS total FROM hv_memory_operations")).toMatchObject({ total: 1 });
+    expect(await f.db.documents(async tx => ({total: Object.keys((await tx.doc(memoryDocuments,"agent",null)).operations).length}))).toMatchObject({ total: 1 });
     expect(await memory.publishResearch(f.analyst, "next", researchInput(f.now))).toMatchObject({ ref: "m2" });
     // A late FK failure also rolls back the counter and receipt.
-    await expect(f.db.transaction(async (tx) => {
-      await tx.run("UPDATE hv_memory_counters SET next_number=99 WHERE agent_id='agent'");
-      await tx.run("INSERT INTO hv_memory_links(agent_id,source_number,target_number,relation) VALUES ('agent',2,999,'based_on')");
+    await expect(f.db.documents(async (tx) => {
+      (await tx.doc(memoryDocuments,"agent",null)).nextNumber = 99;
+      throw new Error("rollback transaction");
     })).rejects.toThrow();
-    expect(await f.db.get("SELECT next_number FROM hv_memory_counters WHERE agent_id='agent'")).toMatchObject({ next_number: 3 });
+    expect(await f.db.documents(async tx => ({next_number: (await tx.doc(memoryDocuments,"agent",null)).nextNumber}))).toMatchObject({ next_number: 3 });
   });
   it("blocks new model publications after agent disablement but preserves committed receipts and read access", async () => {
     const { memory } = f.services(), input = researchInput(f.now);
     const original = await memory.publishResearch(f.analyst, "before-stop", input);
-    await f.db.run("UPDATE hv_agents SET enabled=0 WHERE id='agent'");
+    await f.db.documents(tx => updateAgent(tx,"agent",{enabled: false}));
     expect(await memory.publishResearch(f.analyst, "before-stop", input)).toEqual(original);
     await expect(memory.publishResearch(f.analyst, "after-stop", input)).rejects.toThrow("Agent is disabled");
     expect((await memory.get("agent", original.ref)).ref).toBe(original.ref);
@@ -54,7 +58,7 @@ describe("immutable Agent-scoped memories", () => {
   it("allows terminal/expired exact replay but rejects new effects", async () => {
     const { memory } = f.services(), input = researchInput(f.now);
     const original = await memory.publishResearch(f.analyst, "done", input);
-    await f.db.run("UPDATE hv_subagent_runs SET status='completed' WHERE id='run-analyst'");
+    await f.db.documents(async tx => { const run = (await readSubagentRuns(tx,"agent")).find(row => row.id === "run-analyst")!; await putSubagentRun(tx,{...run,status: "completed"}); });
     expect(await memory.publishResearch(f.analyst, "done", input)).toEqual(original);
     await expect(memory.publishResearch(f.analyst, "late", input)).rejects.toThrow("active");
   });
@@ -66,7 +70,7 @@ describe("immutable Agent-scoped memories", () => {
     expect(await memory.tradingContext("agent", "BTC", researchRequirement)).toMatchObject({ requirements: [{ ref: "m2", status: "stale", consumerStatus: "stale", summary: null }] });
     expect(await memory.tradingContext("agent", "ETH", researchRequirement)).toMatchObject({ requirements: [{ ref: null, status: "missing" }] });
     await memory.publishResearch(f.analyst, "new-report", researchInput(f.now));
-    await f.db.run("UPDATE hv_memories SET retracted_at=?,retraction_reason='Withdrawn evidence' WHERE agent_id='agent' AND number=3", f.now);
+    await f.db.documents(async tx => { const row = (await tx.doc(memoryDocuments,"agent",null)).publications.find(row => row.number === 3)!; row.retracted_at = f.now; row.retraction_reason = "Withdrawn evidence"; });
     expect(await memory.tradingContext("agent", "BTC", researchRequirement)).toMatchObject({ requirements: [{ ref: "m3", status: "retracted", summary: null }] });
     expect((await memory.list("agent", { status: "retracted" })).items.map((item) => item.ref)).toEqual(["m3"]);
     expect((await memory.get("agent", "m1")).content).toContain("Facts");
@@ -80,7 +84,7 @@ describe("immutable Agent-scoped memories", () => {
   ])("evaluates published research independently of an $name producer", async ({ enabled, archived }) => {
     const { memory } = f.services(), boundary = f.now;
     await memory.publishResearch(f.analyst, "initial", researchInput(boundary, { requestedValidUntil: boundary + 600_000 }));
-    await f.db.run("UPDATE hv_subagents SET enabled=?,archived=? WHERE id='analyst'", enabled, archived);
+    await f.db.documents(async tx => { const row = (await readSubagentDefinitions(tx,"agent")).find(row => row.id === "analyst")!; await putSubagentDefinition(tx,{...row,enabled: Boolean(enabled),archived: Boolean(archived)}); });
     const expectStatus = async (status: string) => {
       expect(await memory.get("agent", "m1")).toMatchObject({ status });
       expect((await memory.list("agent", { status })).items.map((item) => item.ref)).toEqual(["m1"]);
@@ -96,7 +100,7 @@ describe("immutable Agent-scoped memories", () => {
     await expectStatus("fresh");
     f.now = boundary + 600_000;
     await expectStatus("stale");
-    await f.db.run("UPDATE hv_memories SET retracted_at=?,retraction_reason='Withdrawn evidence' WHERE agent_id='agent' AND number=1", f.now);
+    await f.db.documents(async tx => { const row = (await tx.doc(memoryDocuments,"agent",null)).publications.find(row => row.number === 1)!; row.retracted_at = f.now; row.retraction_reason = "Withdrawn evidence"; });
     await expectStatus("retracted");
   });
   it("preserves optional and legacy research data without interpreting labels as trade readiness", async () => {
@@ -166,7 +170,7 @@ describe("immutable Agent-scoped memories", () => {
     const report = await artifacts.create("agent", "report", { title: "Evidence", mediaType: "text/markdown", content: `Facts artifact:${child.id}` });
     // Publication uses the injected time; artifacts have ordinary real-clock TTLs.
     await memory.publishResearch(f.analyst, "evidence", researchInput(f.now, { artifactIds: [report.id] }));
-    await f.db.run("UPDATE hv_artifacts SET expires_at=0");
+    await f.db.documents(async tx => { for (const item of (await tx.doc(artifactDocuments,"agent",null)).items) item.expiresAt = 0; });
     await artifacts.cleanup();
     expect((await artifacts.get("agent", report.id)).id).toBe(report.id);
     expect((await artifacts.get("agent", child.id)).id).toBe(child.id);
@@ -176,10 +180,10 @@ describe("immutable Agent-scoped memories", () => {
       await expect(artifacts.retention("agent", id, false)).rejects.toThrow("memory");
     }
     const expired = await artifacts.create("agent", "expired", { title: "Expired", mediaType: "text/plain", content: "Gone" });
-    await f.db.run("UPDATE hv_artifacts SET expires_at=0 WHERE id=?", expired.id);
+    await f.db.documents(async tx => { (await tx.doc(artifactDocuments,"agent",null)).items.find(item => item.id === expired.id)!.expiresAt = 0; });
     await expect(memory.publishResearch(f.analyst, "resurrect", researchInput(f.now, { artifactIds: [expired.id] }))).rejects.toThrow("expired");
     await artifacts.cleanup();
     await expect(artifacts.create("agent", "expired", { title: "Expired", mediaType: "text/plain", content: "Gone" })).rejects.toThrow("unavailable");
-    expect(await f.db.get("SELECT count(*) AS total FROM hv_memory_artifacts")).toMatchObject({ total: 1 });
+    expect(await f.db.documents(async tx => ({total: (await tx.doc(memoryDocuments,"agent",null)).publications.reduce((n,row) => n+row.artifactIds.length,0)}))).toMatchObject({ total: 1 });
   });
 });

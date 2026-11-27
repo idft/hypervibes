@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
+import { putAuthRecord } from "../db/auth-schema.js";
+import { NotificationIndex, NotificationOperationDocument } from "../db/notification-schema.js";
 import { templateDraft } from "../agents/subagent-templates.js";
 
 const message = { title: "Interim daily review", body: "Review m1: sparse evidence; no insight changes applied.", severity: "info" };
@@ -18,7 +20,7 @@ describe("notification tools in application harnesses", () => {
     runtime = await createRuntime(testConfig({ APP_SQLITE_PATH: join(directory, "app.sqlite") }), {
       models, model: { provider: "faux", modelId: "faux-1" }, accountFeedFactory: () => ({ close: async () => {} }), journalFeedFactory: () => ({ close: async () => {} }), journalHistoryFetcher: async () => [],
     });
-    await runtime.database.run("INSERT INTO hv_users(id,name,email) VALUES ('owner','Owner','owner@example.test')");
+    await runtime.database.documents(async (tx) => { await putAuthRecord(tx, "hvUsers", { id: "owner", name: "Owner", email: "owner@example.test", emailVerified: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }); });
     agentId = (await runtime.agents.create("owner", "Desk", randomUUID(), `0x${"a".repeat(40)}`)).id;
     runtime.start(); await runtime.agents.subagents.tick();
   });
@@ -33,7 +35,7 @@ describe("notification tools in application harnesses", () => {
     ]);
     await runtime.agents.send("owner", agentId, "Send an update", randomUUID()); await settled();
     expect((await runtime.notifications.list(agentId)).items).toMatchObject([{ title: message.title, source: "Orchestrator", subagentId: root.id, runId: null, delivery: "web_only" }]);
-    expect(await runtime.database.get("SELECT operation_key FROM hv_notification_operations WHERE agent_id=? AND operation_key LIKE 'tool:%'", agentId)).toMatchObject({ operation_key: expect.stringMatching(/^tool:\d+$/) });
+    expect(await runtime.database.documents(async (tx) => (await tx.doc(NotificationIndex)).operationKeys.map((key) => JSON.parse(key) as string[]).find(([id, key]) => id === agentId && key?.startsWith("tool:"))?.[1])).toMatch(/^tool:\d+$/);
   });
   it("lets a daily reviewer publish a full review then craft a separate summary, with run provenance", async () => {
     const draft = templateDraft("basic-review", { provider: "faux", modelId: "faux-1", thinkingLevel: "" });
@@ -55,6 +57,9 @@ describe("notification tools in application harnesses", () => {
     faux.setResponses([fauxAssistantMessage(fauxToolCall("send_notification", message), { stopReason: "toolUse" }), fauxAssistantMessage("Notifications disabled; continuing")]);
     await runtime.agents.send("owner", agentId, "Send update", randomUUID()); await settled();
     expect((await runtime.notifications.list(agentId)).total).toBe(0);
-    expect(await runtime.database.get("SELECT result FROM hv_notification_operations WHERE agent_id=? AND operation_key LIKE 'tool:%'", agentId)).toEqual({ result: '{"status":"disabled"}' });
+    expect(await runtime.database.documents(async (tx) => {
+      const key = (await tx.doc(NotificationIndex)).operationKeys.find((key) => { const [id, operation] = JSON.parse(key) as string[]; return id === agentId && operation?.startsWith("tool:"); })!;
+      return (await tx.doc(NotificationOperationDocument, key, null)).result?.status;
+    })).toBe("disabled");
   });
 });

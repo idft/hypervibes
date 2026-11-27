@@ -9,9 +9,9 @@ import { defineConfig } from "vite";
 const repository = fileURLToPath(new URL(".", import.meta.url));
 const sourceRoot = resolve(repository, "src");
 const fixtureRoot = resolve(sourceRoot, "screenshot");
-const boundaryNames = new Set(["agents", "subagents", "indicators", "auth-client", "risk"]);
+const boundaryNames = new Set(["agents", "subagents", "indicators", "auth-client", "risk", "notifications"]);
 const browserWebModules = new Set([
-  "app.css", "agent-queries.ts", "subagent-queries.ts", "subagent-mutations.ts", "indicator-queries.ts", "random-uuid.ts", "risk-queries.ts",
+  "app.css", "agent-queries.ts", "subagent-queries.ts", "subagent-mutations.ts", "indicator-queries.ts", "random-uuid.ts", "risk-queries.ts", "notification-queries.ts",
 ]);
 const browserHyperliquidModules = new Set(["decimal.ts", "journal-decimal.ts", "currency-logo.ts", "dashboard-equity.ts"]);
 
@@ -51,7 +51,7 @@ export function screenshotBoundariesPlugin() {
       if (specifier.startsWith("node:") || isBuiltin(specifier)) {
         throw new Error(`Screenshot build rejects Node module: ${specifier}`);
       }
-      if (/^(?:@earendil-works\/|@nktkas\/)/.test(specifier) || /^(?:@tanstack\/react-start|better-auth|drizzle-orm|fastify|viem)(?:\/|$)/.test(specifier)) {
+      if (/^(?:@earendil-works\/|@nktkas\/)/.test(specifier) || /^(?:@tanstack\/react-start|better-auth|fastify|viem)(?:\/|$)/.test(specifier)) {
         throw new Error(`Screenshot build rejects server dependency: ${specifier}`);
       }
       const path = sourcePath(specifier, importer);

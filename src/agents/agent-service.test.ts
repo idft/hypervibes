@@ -3,7 +3,6 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseStep
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { Harness } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
-import { eq } from "drizzle-orm";
 import { HttpTransport } from "@nktkas/hyperliquid";
 import { loadAccountStatus } from "../hyperliquid/account-status.js";
 import { loadTradingCapacity } from "../hyperliquid/trading-capacity.js";
@@ -14,11 +13,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { hvAgents } from "../db/agent-schema.js";
-import { hvUsers } from "../db/auth-schema.js";
+import { updateAgent } from "../db/agent-schema.js";
+import { seedUsers } from "./document-test-fixtures.js";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
-import { agentId, agentName, chatMessage, harnessPrefix, requestId } from "./agent-input.js";
+import { agentId, agentName, chatMessage, requestId } from "./agent-input.js";
 import { configurationToolNames } from "./configuration-contracts.js";
 import { documentationToolNames } from "../documentation/contracts.js";
 
@@ -43,10 +42,10 @@ describe("per-Agent durable execution", () => {
     models = createModels();
     models.setProvider(faux.provider);
     runtime = await createRuntime(config(), options());
-    await runtime.db.insert(hvUsers).values([
+    await seedUsers(runtime.database, [
       { id: "owner", name: "Owner", email: "owner@example.test" },
       { id: "other", name: "Other", email: "other@example.test" },
-    ]).run();
+    ]);
     runtime.start();
   });
   afterEach(async () => {
@@ -126,7 +125,7 @@ describe("per-Agent durable execution", () => {
     await vi.waitFor(() => expect(faux.state.callCount).toBe(1));
     await runtime.agents.send("owner", agent.id, "Must not replay", randomUUID());
     // Simulate interruption between persisting disablement and completing cleanup.
-    await runtime.db.update(hvAgents).set({ enabled: false }).where(eq(hvAgents.id, agent.id)).run();
+    await runtime.database.documents((tx) => updateAgent(tx, agent.id, { enabled: false }));
     await runtime.close(AbortSignal.abort());
     const calls = faux.state.callCount;
     runtime = await createRuntime(config(), options()); runtime.start();
@@ -183,16 +182,13 @@ describe("per-Agent durable execution", () => {
     expect(one.conversationId).not.toBeNull();
     expect((await runtime.agents.chat("owner", one.id)).messages).toEqual([]);
     expect(faux.state.callCount).toBe(0);
-    const tables = await runtime.database.all<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table'");
-    expect(tables.some(({ name }) => name.startsWith(harnessPrefix(one.id)))).toBe(true);
-    expect(tables.some(({ name }) => name.startsWith(harnessPrefix(two.id)))).toBe(true);
     faux.setResponses([fauxAssistantMessage("Only Agent one sees this")]);
     await runtime.agents.send("owner", one.id, "Hello", randomUUID());
     await vi.waitFor(async () => expect((await runtime.agents.chat("owner", one.id)).messages.some((entry) => entry.text === "Only Agent one sees this")).toBe(true));
     expect((await runtime.agents.chat("owner", two.id)).messages).toEqual([]);
   });
 
-  it("enables the native account tool for old roots on reopen without changing model or history", async () => {
+  it("restores the saved root configuration on reopen without changing model or history", async () => {
     const opened = vi.spyOn(Harness, "open");
     const agent = await create();
     const harness = await opened.mock.results[0]!.value as Harness;
@@ -359,7 +355,7 @@ describe("per-Agent durable execution", () => {
 
   it("recovers the same root after an interrupted application provisioning update", async () => {
     const agent = await create();
-    await runtime.db.update(hvAgents).set({ state: "provisioning", conversationId: null }).where(eq(hvAgents.id, agent.id)).run();
+    await runtime.database.documents((tx) => updateAgent(tx, agent.id, { state: "provisioning", conversationId: null }));
     await runtime.close();
     runtime = await createRuntime(config(), options());
     const recovered = await runtime.agents.owned("owner", agent.id);
@@ -476,10 +472,10 @@ describe("per-Agent durable execution", () => {
     expect(await runtime.agents.list("owner")).toHaveLength(1);
   });
 
-  it("marks a failed harness unavailable without closing another Agent or shared SQL", async () => {
+  it("marks a failed harness unavailable without closing another Agent or application storage", async () => {
     const agent = await create();
     const other = await create("Other Agent");
-    vi.spyOn(SqliteStorage.prototype, "commit").mockRejectedValueOnce(new Error("storage failure fixture"));
+    vi.spyOn(await runtime.database.agentStorage(agent.id), "commit").mockRejectedValueOnce(new Error("storage failure fixture"));
     await expect(runtime.agents.send("owner", agent.id, "Hello", randomUUID())).rejects.toThrow();
     await vi.waitFor(async () => expect((await runtime.agents.owned("owner", agent.id)).state).toBe("failed"));
     expect((await runtime.agents.owned("owner", agent.id)).error).not.toContain("storage failure fixture");

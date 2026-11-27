@@ -1,5 +1,4 @@
 import { NotificationService } from "./notifications/notification-service.js";
-import { migrateApplication } from "./db/migrations.js";
 import { AgentService, type AgentServiceOptions } from "./agents/agent-service.js";
 import { createAuth } from "./auth.js";
 import type { AppConfig } from "./config.js";
@@ -28,7 +27,7 @@ export async function createRuntime(config: AppConfig, options: AgentServiceOpti
   const logger = options.logger;
   const databasePath = resolve(config.databasePath);
   logger?.info({ databasePath }, "Opening SQLite database");
-  const connection = openDatabase(config.databasePath);
+  const connection = await openDatabase(config.databasePath);
   const database = new SharedDatabase(connection);
   let release: (() => Promise<void>) | undefined;
   let agents: AgentService | undefined;
@@ -63,16 +62,14 @@ export async function createRuntime(config: AppConfig, options: AgentServiceOpti
   try {
     release = await lockProfile(config.databasePath, (error) => {
       failure = error;
-      // Stop admission synchronously, then drain execution before releasing SQL.
+      // Stop admission synchronously, then drain execution before releasing storage.
       void close().catch((error: unknown) => {
         if (logger) logger.error(error, "Failed to close compromised application storage");
         else console.error("Failed to close compromised application storage", error);
       });
     });
-    // Native migration access is allowed only before the shared queue is used.
-    logger?.info({ databasePath, journalMode: "wal", synchronous: "FULL", foreignKeys: true }, "SQLite database connected and profile locked");
-    const migrations = migrateApplication(connection);
-    logger?.info(migrations, migrations.applied > 0 ? "Database migrations applied" : "Database schema is up to date; no migrations needed");
+    await database.ready();
+    logger?.info({ databasePath }, "Application document store connected and profile locked");
     const db = applicationDatabase(database);
     const auth = createAuth(db, config);
     await auth.$context;
@@ -121,7 +118,7 @@ export async function createRuntime(config: AppConfig, options: AgentServiceOpti
         gateway?.start();
       },
       status(): RuntimeStatus {
-        if (closing || failure || !database.available || !connection.isOpen) throw new Error("Runtime is unavailable");
+        if (closing || failure || !database.available) throw new Error("Runtime is unavailable");
         return { database: "connected", agentExecution: "available" };
       },
       close,

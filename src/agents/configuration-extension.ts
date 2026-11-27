@@ -31,7 +31,7 @@ export function createConfigurationExtension(agentId: string, userId: string, da
   const authorize = async (name: ConfigurationToolName, api: ToolExecutionApi, context: Context): Promise<MemoryActor> => {
     const { actor } = await execution.resolve(agentId, api, context);
     if (actor.agentId !== agentId || actor.runId !== null || actor.subagentId !== `main:${agentId}` || actor.conversationId !== api.conversationId || actor.toolTaskId !== api.taskId) throw new AgentError("Only this Agent's orchestrator can manage configuration", 403);
-    await database.transaction(async (tx) => { await assertActiveActor(tx, actor); await execution.authorize(tx, actor, name); });
+    await database.documents(async (tx) => { await assertActiveActor(tx, actor); await execution.authorize(tx, actor, name); });
     await host.owned(userId, agentId);
     return actor;
   };

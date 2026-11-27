@@ -1,147 +1,96 @@
-import { defineRelationsPart, sql } from "drizzle-orm";
-import { sqliteTable, text, integer, index } from "drizzle-orm/sqlite-core";
+import { sha256, stringToHex } from "viem";
+import { defineDocFamily, type Tx } from "@earendil-works/pi-durable";
+import { copyDocumentValue } from "./document-value.js";
 
-export const hvUsers = sqliteTable("hv_users", {
-  id: text("id").primaryKey(),
-  name: text("name").notNull(),
-  email: text("email").notNull().unique(),
-  emailVerified: integer("email_verified", { mode: "boolean" })
-    .default(false)
-    .notNull(),
-  image: text("image"),
-  createdAt: integer("created_at", { mode: "timestamp_ms" })
-    .default(sql`(cast(unixepoch('subsecond') * 1000 as integer))`)
-    .notNull(),
-  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
-    .default(sql`(cast(unixepoch('subsecond') * 1000 as integer))`)
-    .$onUpdate(() => /* @__PURE__ */ new Date())
-    .notNull(),
+/** Better Auth values at the document boundary. Dates use ISO strings. */
+export type AuthRecord = { [field: string]: string | number | boolean | null };
+export const authModels = ["hvUsers", "hvSessions", "hvAuthAccounts", "hvAuthVerifications", "hvWalletAddresses"] as const;
+export const authRecords = defineDocFamily<{ ids: string[]; unique: Record<string, string>; lookup: Record<string, string[]>; expiry: { id: string; at: number }[] }, null>({
+  kind: "auth.index", version: 1, scope: "session", family: true,
+  initial: () => ({ ids: [], unique: {}, lookup: {}, expiry: [] }), checkpointWhen: () => true,
 });
-
-export const hvSessions = sqliteTable(
-  "hv_sessions",
-  {
-    id: text("id").primaryKey(),
-    expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
-    token: text("token").notNull().unique(),
-    createdAt: integer("created_at", { mode: "timestamp_ms" })
-      .default(sql`(cast(unixepoch('subsecond') * 1000 as integer))`)
-      .notNull(),
-    updatedAt: integer("updated_at", { mode: "timestamp_ms" })
-      .$onUpdate(() => /* @__PURE__ */ new Date())
-      .notNull(),
-    ipAddress: text("ip_address"),
-    userAgent: text("user_agent"),
-    userId: text("user_id")
-      .notNull()
-      .references(() => hvUsers.id, { onDelete: "cascade" }),
-  },
-  (table) => [index("hvSessions_userId_idx").on(table.userId)],
-);
-
-export const hvAuthAccounts = sqliteTable(
-  "hv_auth_accounts",
-  {
-    id: text("id").primaryKey(),
-    accountId: text("account_id").notNull(),
-    providerId: text("provider_id").notNull(),
-    userId: text("user_id")
-      .notNull()
-      .references(() => hvUsers.id, { onDelete: "cascade" }),
-    accessToken: text("access_token"),
-    refreshToken: text("refresh_token"),
-    idToken: text("id_token"),
-    accessTokenExpiresAt: integer("access_token_expires_at", {
-      mode: "timestamp_ms",
-    }),
-    refreshTokenExpiresAt: integer("refresh_token_expires_at", {
-      mode: "timestamp_ms",
-    }),
-    scope: text("scope"),
-    password: text("password"),
-    createdAt: integer("created_at", { mode: "timestamp_ms" })
-      .default(sql`(cast(unixepoch('subsecond') * 1000 as integer))`)
-      .notNull(),
-    updatedAt: integer("updated_at", { mode: "timestamp_ms" })
-      .$onUpdate(() => /* @__PURE__ */ new Date())
-      .notNull(),
-  },
-  (table) => [index("hvAuthAccounts_userId_idx").on(table.userId)],
-);
-
-export const hvAuthVerifications = sqliteTable(
-  "hv_auth_verifications",
-  {
-    id: text("id").primaryKey(),
-    identifier: text("identifier").notNull(),
-    value: text("value").notNull(),
-    expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
-    createdAt: integer("created_at", { mode: "timestamp_ms" })
-      .default(sql`(cast(unixepoch('subsecond') * 1000 as integer))`)
-      .notNull(),
-    updatedAt: integer("updated_at", { mode: "timestamp_ms" })
-      .default(sql`(cast(unixepoch('subsecond') * 1000 as integer))`)
-      .$onUpdate(() => /* @__PURE__ */ new Date())
-      .notNull(),
-  },
-  (table) => [index("hvAuthVerifications_identifier_idx").on(table.identifier)],
-);
-
-export const hvWalletAddresses = sqliteTable(
-  "hv_wallet_addresses",
-  {
-    id: text("id").primaryKey(),
-    userId: text("user_id")
-      .notNull()
-      .references(() => hvUsers.id, { onDelete: "cascade" }),
-    address: text("address").notNull(),
-    chainId: integer("chain_id").notNull(),
-    isPrimary: integer("is_primary", { mode: "boolean" }).default(false),
-    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
-  },
-  (table) => [index("hvWalletAddresses_userId_idx").on(table.userId)],
-);
-
-export const authRelations = defineRelationsPart(
-  {
-    hvUsers,
-    hvSessions,
-    hvAuthAccounts,
-    hvAuthVerifications,
-    hvWalletAddresses,
-  },
-  (r) => ({
-    hvUsers: {
-      hvSessions: r.many.hvSessions({
-        from: r.hvUsers.id,
-        to: r.hvSessions.userId,
-      }),
-      hvAuthAccounts: r.many.hvAuthAccounts({
-        from: r.hvUsers.id,
-        to: r.hvAuthAccounts.userId,
-      }),
-      hvWalletAddresses: r.many.hvWalletAddresses({
-        from: r.hvUsers.id,
-        to: r.hvWalletAddresses.userId,
-      }),
-    },
-    hvSessions: {
-      hvUsers: r.one.hvUsers({
-        from: r.hvSessions.userId,
-        to: r.hvUsers.id,
-      }),
-    },
-    hvAuthAccounts: {
-      hvUsers: r.one.hvUsers({
-        from: r.hvAuthAccounts.userId,
-        to: r.hvUsers.id,
-      }),
-    },
-    hvWalletAddresses: {
-      hvUsers: r.one.hvUsers({
-        from: r.hvWalletAddresses.userId,
-        to: r.hvUsers.id,
-      }),
-    },
-  }),
-);
+export const authRecord = defineDocFamily<{ value: AuthRecord | null }, null>({
+  kind: "auth.record", version: 1, scope: "session", family: true,
+  initial: () => ({ value: null }), checkpointWhen: () => true,
+});
+export const authRecordKey = (model: string, id: string) => JSON.stringify([model, id]);
+export const authLookupFields = ["userId", "identifier", "address", "accountId", "providerId"];
+export const authUniqueFields = (model: string) => model === "hvUsers" ? ["email"] : model === "hvSessions" ? ["token"] : [];
+export const authUniqueKey = (field: string, value: unknown) => sha256(stringToHex(JSON.stringify([field, value]))).slice(2);
+export async function readAuthRecords(tx: Tx, model: string, lookup?: { field: string; value: string }): Promise<AuthRecord[]> {
+  const index = await tx.doc(authRecords, model, null);
+  const rows: AuthRecord[] = [];
+  const ids = lookup ? index.lookup[authUniqueKey(lookup.field, lookup.value)] ?? [] : index.ids;
+  for (const id of ids) {
+    const row = (await tx.doc(authRecord, authRecordKey(model, id), null)).value;
+    if (row) rows.push(copyDocumentValue(row));
+  }
+  return rows;
+}
+export async function putAuthRecord(tx: Tx, model: string, value: AuthRecord) {
+  const id = String(value.id);
+  const index = await tx.doc(authRecords, model, null);
+  for (const field of authUniqueFields(model)) {
+    const owner = index.unique[authUniqueKey(field, value[field])];
+    if (owner && owner !== id) throw new Error(`Duplicate auth ${field}`);
+  }
+  const record = await tx.doc(authRecord, authRecordKey(model, id), null);
+  if (record.value) {
+    for (const field of authUniqueFields(model)) delete index.unique[authUniqueKey(field, record.value[field])];
+    for (const field of authLookupFields) {
+      const key = authUniqueKey(field, record.value[field]);
+      if (index.lookup[key]) index.lookup[key] = index.lookup[key]!.filter((candidate) => candidate !== id);
+      if (index.lookup[key]?.length === 0) delete index.lookup[key];
+    }
+  }
+  for (const field of authUniqueFields(model)) index.unique[authUniqueKey(field, value[field])] = id;
+  for (const field of authLookupFields) if (value[field] != null) {
+    const key = authUniqueKey(field, value[field]);
+    if (!index.lookup[key]) index.lookup[key] = [];
+    index.lookup[key]!.push(id);
+  }
+  if (!index.ids.includes(id)) index.ids.push(id);
+  const previousExpiry = index.expiry.findIndex((entry) => entry.id === id);
+  if (previousExpiry >= 0) index.expiry.splice(previousExpiry, 1);
+  const at = typeof value.expiresAt === "string" || typeof value.expiresAt === "number" ? new Date(value.expiresAt).getTime() : NaN;
+  if (Number.isFinite(at)) {
+    let low = 0, high = index.expiry.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (index.expiry[middle]!.at <= at) low = middle + 1;
+      else high = middle;
+    }
+    index.expiry.splice(low, 0, { id, at });
+  }
+  record.value = copyDocumentValue(value);
+}
+/** Retire at most `limit` expired records, without reading any live bearer records. */
+export async function pruneExpiredAuthRecords(tx: Tx, model: string, now: number, limit: number) {
+  const index = await tx.doc(authRecords, model, null);
+  let count = 0;
+  while (count < limit && index.expiry[0] && index.expiry[0].at < now) {
+    await deleteAuthRecord(tx, model, index.expiry[0].id);
+    count++;
+  }
+  return count;
+}
+export async function deleteAuthRecord(tx: Tx, model: string, id: string) {
+  const index = await tx.doc(authRecords, model, null);
+  const record = await tx.doc(authRecord, authRecordKey(model, id), null);
+  if (record.value) {
+    for (const field of authUniqueFields(model)) delete index.unique[authUniqueKey(field, record.value[field])];
+    for (const field of authLookupFields) {
+      const key = authUniqueKey(field, record.value[field]);
+      if (index.lookup[key]) index.lookup[key] = index.lookup[key]!.filter((candidate) => candidate !== id);
+      if (index.lookup[key]?.length === 0) delete index.lookup[key];
+    }
+  }
+  const expiration = index.expiry.findIndex((entry) => entry.id === id);
+  if (expiration >= 0) index.expiry.splice(expiration, 1);
+  const position = index.ids.indexOf(id);
+  if (position >= 0) index.ids.splice(position, 1);
+  await tx.retireDoc(authRecord, authRecordKey(model, id));
+  if (model === "hvUsers") for (const child of ["hvSessions", "hvAuthAccounts", "hvWalletAddresses"]) {
+    for (const row of await readAuthRecords(tx, child)) if (row.userId === id) await deleteAuthRecord(tx, child, String(row.id));
+  }
+}

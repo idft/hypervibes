@@ -6,9 +6,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { hvUsers, hvWalletAddresses } from "../db/auth-schema.js";
-import { hvHyperliquidSettings } from "../db/exchange-schema.js";
-import { eq } from "drizzle-orm";
+import { putAuthRecord } from "../db/auth-schema.js";
+import { HyperliquidSettingsDocument } from "./service.js";
+import { RiskSettingsDocument } from "../db/risk-schema.js";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
 import { BUILDER_RECIPIENT } from "./constants.js";
@@ -130,7 +130,9 @@ describe("Hyperliquid account service", () => {
       journalFeedFactory: () => ({ close: async () => {} }),
       journalHistoryFetcher: async () => [],
     });
-    await runtime.db.insert(hvUsers).values({ id: user.id, name: "Owner", email: "owner@example.test" }).run();
+    await runtime.db.documents(async (tx) => {
+      await putAuthRecord(tx, "hvUsers", { id: user.id, name: "Owner", email: "owner@example.test", emailVerified: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    });
   });
   afterEach(async () => {
     vi.unstubAllGlobals();
@@ -234,12 +236,22 @@ describe("Hyperliquid account service", () => {
     await risk.save(agent.id, input);
     const configured = await runtime.hyperliquid.agentTradingCapacity(user.id, agent.id, "ETH");
     expect(configured).toMatchObject({ capacityStatus: "unavailable", hostRisk: { status: "configured", maxOrderNotional: { value: input.maxOrderNotional } } });
-    await runtime.database.run("UPDATE hv_risk_settings SET max_order_notional='' WHERE agent_id=?", agent.id);
+    await runtime.database.documents(async (tx) => {
+      const doc = await tx.doc(RiskSettingsDocument, agent.id, null);
+      if (doc.value) doc.value.maxOrderNotional = "";
+    });
     const malformed = await runtime.hyperliquid.agentTradingCapacity(user.id, agent.id, "ETH");
     expect(malformed).toMatchObject({ hostRisk: { status: "malformed", policyRevision: null, tradingEnabled: { status: "unknown", value: null }, maxOrderNotional: { status: "unknown", value: null } } });
-    const query = runtime.database.query.bind(runtime.database);
-    const failure = vi.spyOn(runtime.database, "query").mockImplementation((sql, params, method) => /from\s+"?hv_risk_settings/i.test(sql)
-      ? Promise.reject(new Error("private read failure")) : query(sql, params, method));
+    const documents = runtime.database.documents.bind(runtime.database);
+    const failure = vi.spyOn(runtime.database, "documents").mockImplementation((callback) => documents((tx) => callback(new Proxy(tx, {
+      get(target, property, receiver) {
+        if (property === "doc") return (...args: unknown[]) => {
+          if (args[0] === RiskSettingsDocument) throw new Error("private read failure");
+          return Reflect.apply(target.doc, target, args);
+        };
+        return Reflect.get(target, property, receiver);
+      },
+    }))));
     try {
       const failed = await runtime.hyperliquid.agentTradingCapacity(user.id, agent.id, "ETH");
       expect(failed).toMatchObject({ hostRisk: { status: "read_failed", policyRevision: null, updatedAt: null } });
@@ -249,9 +261,15 @@ describe("Hyperliquid account service", () => {
   });
 
   async function signingFixture() {
-    await runtime.db.insert(hvWalletAddresses).values({ id: randomUUID(), userId: user.id, address: user.walletAddress, chainId: 42161, isPrimary: true, createdAt: new Date() }).run();
+    await runtime.db.documents(async (tx) => {
+      const id = randomUUID();
+      await putAuthRecord(tx, "hvWalletAddresses", { id, userId: user.id, address: user.walletAddress, chainId: 42161, isPrimary: true, createdAt: new Date().toISOString() });
+    });
     await runtime.hyperliquid.storeApiWallet(user.id, "import", signerPrivateKey);
-    await runtime.db.update(hvHyperliquidSettings).set({ apiWalletApprovedAt: Date.now(), builderFeeApprovedAt: Date.now(), builderFeeTenthsOfBp: 10 }).where(eq(hvHyperliquidSettings.userId, user.id)).run();
+    await runtime.db.documents(async (tx) => {
+      const doc = await tx.doc(HyperliquidSettingsDocument, user.id, null);
+      if (doc.value) Object.assign(doc.value, { apiWalletApprovedAt: Date.now(), builderFeeApprovedAt: Date.now(), builderFeeTenthsOfBp: 10 });
+    });
   }
 
   it("verifies live owner/signer authority and uses vaultAddress only for owned subaccounts", async () => {
@@ -279,7 +297,10 @@ describe("Hyperliquid account service", () => {
     expect((await runtime.hyperliquid.orderAuthority(user.id, agent.id, new AbortController().signal, false)).builder.f).toBe(0);
     const foreign = await runtime.agents.create(user.id, "Foreign", randomUUID(), `0x${"ff".repeat(20)}`);
     await expect(runtime.hyperliquid.orderAuthority(user.id, foreign.id, new AbortController().signal, false)).rejects.toThrow("ownership");
-    await runtime.db.update(hvHyperliquidSettings).set({ apiWalletExpiresAt: Date.now() - 1 }).where(eq(hvHyperliquidSettings.userId, user.id)).run();
+    await runtime.db.documents(async (tx) => {
+      const doc = await tx.doc(HyperliquidSettingsDocument, user.id, null);
+      if (doc.value) Object.assign(doc.value, { apiWalletExpiresAt: Date.now() - 1 });
+    });
     await expect(runtime.hyperliquid.orderAuthority(user.id, agent.id, new AbortController().signal, false)).rejects.toThrow("approve a trading signer");
   });
 

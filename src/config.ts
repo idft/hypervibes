@@ -26,11 +26,11 @@ export interface AppConfig {
 export function defaultDatabasePath(env: NodeJS.ProcessEnv, platform = process.platform, home = homedir()): string {
   if (platform === "win32") {
     const appData = env.APPDATA?.trim();
-    return win32.join(appData && win32.isAbsolute(appData) ? appData : win32.join(home, "AppData", "Roaming"), "HyperVibes", "hypervibes.sqlite");
+    return win32.join(appData && win32.isAbsolute(appData) ? appData : win32.join(home, "AppData", "Roaming"), "HyperVibes", "hypervibes-documents.sqlite");
   }
-  if (platform === "darwin") return join(home, "Library", "Application Support", "HyperVibes", "hypervibes.sqlite");
+  if (platform === "darwin") return join(home, "Library", "Application Support", "HyperVibes", "hypervibes-documents.sqlite");
   const dataHome = env.XDG_DATA_HOME?.trim();
-  return join(dataHome && isAbsolute(dataHome) ? dataHome : join(home, ".local", "share"), "hypervibes", "hypervibes.sqlite");
+  return join(dataHome && isAbsolute(dataHome) ? dataHome : join(home, ".local", "share"), "hypervibes", "hypervibes-documents.sqlite");
 }
 
 /** OS-appropriate per-user storage for disposable cached assets. */

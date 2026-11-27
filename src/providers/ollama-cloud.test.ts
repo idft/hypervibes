@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { hvUsers } from "../db/auth-schema.js";
+import { putAuthRecord } from "../db/auth-schema.js";
 import { createRuntime, type AppRuntime } from "../runtime.js";
 import { testConfig } from "../test-config.js";
 import { fetchModels, ollamaCloudProvider } from "./ollama-cloud.js";
@@ -144,10 +144,10 @@ describe("ollama cloud provider", () => {
     };
     runtime = await createRuntime(config(), options());
     try {
-      await runtime.db.insert(hvUsers).values([
-        { id: "owner", name: "Owner", email: "owner@example.test" },
-        { id: "other", name: "Other", email: "other@example.test" },
-      ]).run();
+      await runtime.db.documents(async (tx) => {
+        await putAuthRecord(tx, "hvUsers", { id: "owner", name: "Owner", email: "owner@example.test" });
+        await putAuthRecord(tx, "hvUsers", { id: "other", name: "Other", email: "other@example.test" });
+      });
       runtime.start();
       await connect("owner", "key-secret");
       const choices = await runtime.providers.choices("owner");

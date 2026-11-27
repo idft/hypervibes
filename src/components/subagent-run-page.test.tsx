@@ -21,6 +21,7 @@ const entry = (id: number, kind: string, model: EntryRecord["model"]) => ({ id, 
 const initial: RunDetail = {
   children: [],
   definition: { ...definition, instructions: "Changed since execution" }, run,
+  context: { version: 2, instructions: "Saved worker instructions captured at admission", insightStatus: "snapshot", insights: { agent: { scope: { kind: "agent" }, version: 0, content: "" }, worker: { scope: { kind: "worker", subagentId: definition.id }, version: 0, content: "" } } },
   prior: [entry(1, "pi.user", [{ role: "user", content: "Earlier assignment", timestamp: 1 }])],
   entries: [entry(2, "pi.user", [{ role: "user", content: run.task, timestamp: 1 }]), entry(3, "pi.assistant", [fauxAssistantMessage([{ type: "thinking", thinking: "Reasoning evidence" }, { type: "text", text: "Full assistant response" }, { type: "toolCall", id: "call", name: "get_account", arguments: { coin: "BTC" } }], { stopReason: "toolUse", timestamp: 1 })]), entry(4, "pi.tool", [{ role: "toolResult", toolCallId: "call", toolName: "get_account", content: [{ type: "text", text: "Complete tool output" }], isError: false, timestamp: 1 }])],
 };
@@ -339,7 +340,8 @@ describe("sub-agent run history and details", () => {
     await act(async () => instructionsButton.click());
     const dialog = document.querySelector("dialog")!;
     expect(dialog.open).toBe(true);
-    expect(dialog.textContent).toContain("Saved worker instructions");
+    expect(dialog.textContent).toContain(initial.context!.instructions);
+    expect(dialog.textContent).toContain("Insights snapshot: snapshot");
     expect(dialog.textContent).not.toContain("Changed since execution");
     expect(dialog.querySelector("pre")?.className).toContain("min-h-0 overflow-y-auto");
     expect(dialog.querySelector("header")?.className).toContain("shrink-0");
@@ -361,6 +363,18 @@ describe("sub-agent run history and details", () => {
     expect(document.querySelector("dialog")).toBeNull();
     expect([...container.querySelectorAll("article")].every((article) => article.textContent?.trim())).toBe(true);
     expect(container.querySelectorAll("hr")).toHaveLength(1);
+  });
+  it("reports unavailable admission context without reconstructing instructions from configuration", async () => {
+    const withoutContext = { ...initial };
+    delete withoutContext.context;
+    await act(async () => root.render(<SubagentRunPage initial={withoutContext} />));
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Instructions at execution"]')!.click());
+    const dialog = document.querySelector("dialog")!;
+    expect(dialog.textContent).toContain("Assignment context is unavailable.");
+    expect(dialog.textContent).toContain("Insights snapshot: unavailable");
+    expect(dialog.textContent).not.toContain("Saved worker instructions");
+    expect(dialog.textContent).not.toContain("Changed since execution");
+    expect(dialog.textContent).not.toContain("legacy/none");
   });
   it("pins the header with an Instructions button and scrolls current and earlier transcript together", async () => {
     await act(async () => root.render(<SubagentRunPage initial={initial} />));

@@ -1,14 +1,14 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { hvAgents } from "../db/agent-schema.js";
-import { hvUsers } from "../db/auth-schema.js";
+import { insertAgent, updateAgent } from "../db/agent-schema.js";
+import { seedUsers, seedRun, patchRun, patchDefinition } from "./document-test-fixtures.js";
+import { putSubagentDefinition, readSubagentRuns } from "./subagent-documents.js";
+import { runContextDocuments, runContextKey } from "../db/execution-schema.js";
 import { openDatabase } from "../db/database.js";
-import { migrateApplication } from "../db/migrations.js";
 import { applicationDatabase, SharedDatabase, type ApplicationDatabase } from "../db/shared-database.js";
-import { hvSubagents, hvSubagentRuns, type SubagentRow, type SubagentRun } from "../db/subagent-schema.js";
+import type { SubagentRow, SubagentRun } from "../db/subagent-schema.js";
 import type { MemoryActor } from "../memory/operations.js";
 import { BackgroundTaskService } from "./background-task-service.js";
 import type { BackgroundTaskHost } from "./background-task-contracts.js";
@@ -21,33 +21,33 @@ describe("background task trusted admission", () => {
   beforeEach(async () => {
     directory = mkdtempSync(join(tmpdir(), "hv-background-"));
     const connection = openDatabase(join(directory, "test.sqlite"));
-    migrateApplication(connection);
     database = new SharedDatabase(connection); db = applicationDatabase(database);
     execution = new ExecutionContextService(database);
-    await db.insert(hvUsers).values({ id: "owner", name: "Owner", email: "owner@example.test" }).run();
-    await db.insert(hvAgents).values({ id: "agent", userId: "owner", name: "Desk", creationRequestId: "creation", state: "ready", enabled: true, createdAt: Date.now(), updatedAt: Date.now() }).run();
-    worker = (await db.insert(hvSubagents).values({ id: "worker", agentId: "agent", kind: "worker", name: "Analyst", instructions: "Evaluate only. Preserve evidence.", provider: "faux", modelId: "faux-1", enabled: false, persistent: true, conversationId: 123, tools: ["start_background_task", "stop_background_task", "delegate_subagent", "list_subagents", "publish_research", "get_subagent_run"], createdAt: Date.now(), updatedAt: Date.now() }).returning().all())[0]!;
-    parent = (await db.insert(hvSubagentRuns).values({ id: "parent", agentId: "agent", subagentId: worker.id, requestId: "manual", source: "manual", task: "Evaluate BTC and ETH. Do not trade. Total hypothetical budget is 100 USD, not per instrument.", config: worker, phase: "executing", status: "running", conversationId: 123, deadlineAt: Date.now() + 60000, createdAt: Date.now() }).returning().all())[0]!;
-    await database.transaction((tx) => execution.snapshotRunTx(tx, parent));
+    await seedUsers(database);
+    await database.documents((tx) => insertAgent(tx, { id: "agent", userId: "owner", name: "Desk", creationRequestId: "creation", state: "ready", enabled: true, conversationId: null, initialProvider: null, initialModelId: null, error: null, tradingAccountAddress: null, createdAt: Date.now(), updatedAt: Date.now() }));
+    worker = { id: "worker", agentId: "agent", kind: "worker", name: "Analyst", instructions: "Evaluate only. Preserve evidence.", provider: "faux", modelId: "faux-1", enabled: false, persistent: true, conversationId: 123, tools: ["start_background_task", "stop_background_task", "delegate_subagent", "list_subagents", "publish_research", "get_subagent_run"], description: "", thinkingLevel: "", triggers: { inboxEnabled: false, workerDelegates: [], researchSources: [], fills: false, orderChanges: false }, templateOrigin: null, archived: false, delegatable: true, schedule: "", delaySeconds: 0, nextRunAt: null, completion: "save", timeoutSeconds: 900, createdAt: Date.now(), updatedAt: Date.now() };
+    await database.documents((tx) => putSubagentDefinition(tx, worker));
+    await seedRun(database, { id: "parent", agentId: "agent", subagentId: worker.id, requestId: "manual", source: "manual", task: "Evaluate BTC and ETH. Do not trade. Total hypothetical budget is 100 USD, not per instrument.", config: worker, phase: "executing", status: "running", conversationId: 123, deadlineAt: Date.now() + 60000, createdAt: Date.now() });
+    parent = (await database.documents((tx) => readSubagentRuns(tx, "agent")))[0]!;
     actor = { agentId: "agent", userId: null, subagentId: worker.id, runId: parent.id, conversationId: 123, toolTaskId: 10 };
     let tail: Promise<unknown> = Promise.resolve();
     host = {
       execute: <T>(_agentId: string, action: () => Promise<T>) => { const result = tail.then(action); tail = result.catch(() => {}); return result; },
-      internalRun: async (agentId, id) => { const run = await db.select().from(hvSubagentRuns).where(and(eq(hvSubagentRuns.agentId, agentId), eq(hvSubagentRuns.id, id))).get(); if (!run) throw new Error("Run missing"); return run; },
+      internalRun: async (agentId, id) => { const run = await database.documents(async (tx) => (await readSubagentRuns(tx, agentId)).find((run) => run.id === id)); if (!run) throw new Error("Run missing"); return run; },
       dispatch: vi.fn(async () => {}),
       dispatchDeferred: vi.fn(),
-      stop: vi.fn(async (_agentId, id) => { await db.update(hvSubagentRuns).set({ status: "cancelled", phase: "settled", finishedAt: Date.now() }).where(eq(hvSubagentRuns.id, id)).run(); }),
+      stop: vi.fn(async (_agentId, id) => { await patchRun(database, id, { status: "cancelled", phase: "settled", finishedAt: Date.now() }); }),
       changed: vi.fn(),
     };
     service = new BackgroundTaskService(db, database, execution, host);
   });
   afterEach(async () => { await database.close(); rmSync(directory, { recursive: true, force: true }); });
   const start = () => service.start("agent", args, { actor });
-  async function patchParent(patch: Partial<SubagentRun>) { await db.update(hvSubagentRuns).set(patch).where(eq(hvSubagentRuns.id, parent.id)).run(); }
+  async function patchParent(patch: Partial<SubagentRun>) { await patchRun(database, parent.id, patch); }
 
   it("inherits frozen context and permissions, with a fresh conversation and fixed deadline, even for a paused manual worker", async () => {
     const context = await execution.runContext("agent", parent);
-    await db.update(hvSubagents).set({ tools: [], instructions: "Changed after admission", persistent: false }).where(eq(hvSubagents.id, worker.id)).run();
+    await patchDefinition(database, worker.id, { tools: [], instructions: "Changed after admission", persistent: false });
     const child = await start();
     expect(child).toMatchObject({ parentRunId: parent.id, childLabel: args.label, instrument: "BTC", status: "queued", phase: "queued", conversationId: null, taskId: null, source: "manual", deadlineAt: parent.deadlineAt, reportedAt: null, deliveredAt: null });
     expect(child.createdAt).toBeGreaterThanOrEqual(parent.createdAt);
@@ -68,9 +68,9 @@ describe("background task trusted admission", () => {
   it("deduplicates exact durable tool-task replay, including after completion, but rejects changed arguments", async () => {
     const [first, replay] = await Promise.all([start(), start()]);
     expect(replay.id).toBe(first.id);
-    expect(await db.select().from(hvSubagentRuns).all()).toHaveLength(2);
+    expect(await database.documents((tx) => readSubagentRuns(tx, "agent"))).toHaveLength(2);
     await expect(service.start("agent", { ...args, task: "Changed" }, { actor })).rejects.toThrow("reused");
-    await db.update(hvSubagentRuns).set({ status: "completed", phase: "settled" }).where(eq(hvSubagentRuns.id, first.id)).run();
+    await patchRun(database, first.id, { status: "completed", phase: "settled" });
     await patchParent({ status: "completed", phase: "settled" });
     expect((await start()).id).toBe(first.id);
   });
@@ -88,7 +88,7 @@ describe("background task trusted admission", () => {
     expect(await start()).toEqual(admitted);
     expect(host.dispatch).toHaveBeenCalledTimes(2);
     expect(vi.mocked(host.dispatch).mock.calls.map(([run]) => run.id)).toEqual([admitted.id, admitted.id]);
-    expect(await db.select().from(hvSubagentRuns).all()).toHaveLength(2);
+    expect(await database.documents((tx) => readSubagentRuns(tx, "agent"))).toHaveLength(2);
     await expect(service.start("agent", { ...args, task: "Changed" }, { actor })).rejects.toThrow("reused");
     expect(host.dispatchDeferred).toHaveBeenCalledTimes(1);
   });
@@ -96,7 +96,7 @@ describe("background task trusted admission", () => {
   it("does not admit or dispatch a child when the tool call is already aborted", async () => {
     const reason = new Error("Tool call aborted");
     await expect(service.start("agent", args, { actor }, AbortSignal.abort(reason))).rejects.toBe(reason);
-    expect(await db.select().from(hvSubagentRuns).all()).toHaveLength(1);
+    expect(await database.documents((tx) => readSubagentRuns(tx, "agent"))).toHaveLength(1);
     expect(host.dispatch).not.toHaveBeenCalled();
     expect(host.dispatchDeferred).not.toHaveBeenCalled();
   });
@@ -122,7 +122,7 @@ describe("background task trusted admission", () => {
 
   it("rejects nested spawning even if a forged child config includes the spawning tools", async () => {
     const child = await start();
-    await db.update(hvSubagentRuns).set({ config: worker, conversationId: 456, phase: "executing", status: "running" }).where(eq(hvSubagentRuns.id, child.id)).run();
+    await patchRun(database, child.id, { config: worker, conversationId: 456, phase: "executing", status: "running" });
     await expect(service.start("agent", args, { actor: { ...actor, runId: child.id, conversationId: 456, toolTaskId: 11 } })).rejects.toThrow("cannot start");
   });
 
@@ -132,9 +132,9 @@ describe("background task trusted admission", () => {
   });
 
   it("rejects disabled Agents, expired assignments, and inactive parents", async () => {
-    await db.update(hvAgents).set({ enabled: false }).where(eq(hvAgents.id, "agent")).run();
+    await database.documents((tx) => updateAgent(tx, "agent", { enabled: false }));
     await expect(start()).rejects.toThrow("disabled");
-    await db.update(hvAgents).set({ enabled: true }).where(eq(hvAgents.id, "agent")).run();
+    await database.documents((tx) => updateAgent(tx, "agent", { enabled: true }));
     await patchParent({ deadlineAt: Date.now() - 1 });
     await expect(start()).rejects.toThrow("deadline");
     await patchParent({ deadlineAt: Date.now() + 60000, status: "cancelled" });
@@ -144,7 +144,7 @@ describe("background task trusted admission", () => {
   it("counts completed children toward the total fan-out limit", async () => {
     for (let index = 0; index < 32; index++) {
       const child = await service.start("agent", { ...args, label: `Task ${index}` }, { actor: { ...actor, toolTaskId: 100 + index } });
-      await db.update(hvSubagentRuns).set({ status: "completed", phase: "settled" }).where(eq(hvSubagentRuns.id, child.id)).run();
+      await patchRun(database, child.id, { status: "completed", phase: "settled" });
     }
     await expect(start()).rejects.toThrow("at most 32");
     expect(host.dispatch).toHaveBeenCalledTimes(32);
@@ -163,25 +163,40 @@ describe("background task trusted admission", () => {
   });
 
   it("rejects stopping another parent's child in the same Agent and worker", async () => {
-    const child = await start();
-    await db.insert(hvSubagentRuns).values({ id: "other-parent", agentId: "agent", subagentId: worker.id, requestId: "other", source: "manual", task: "Other assignment", config: worker, phase: "settled", status: "completed", createdAt: Date.now() }).run();
-    await db.update(hvSubagentRuns).set({ parentRunId: "other-parent" }).where(eq(hvSubagentRuns.id, child.id)).run();
+    await seedRun(database, { id: "other-parent", agentId: "agent", subagentId: worker.id, requestId: "other", source: "manual", task: "Other assignment", config: worker, phase: "settled", status: "completed", createdAt: Date.now() });
+    await seedRun(database, { id: "other-child", agentId: "agent", subagentId: worker.id, requestId: "other-child", source: "manual", task: "Other child", config: worker, parentRunId: "other-parent", createdAt: Date.now() });
+    const child = await host.internalRun("agent", "other-child");
     await expect(service.stopChild("agent", child.id, actor)).rejects.toThrow("own background tasks");
     expect(host.stop).not.toHaveBeenCalled();
   });
 
-  it("keeps a legacy fallback outside the transaction and does not extend the parent's clock", async () => {
-    await database.run("DELETE FROM hv_subagent_run_contexts WHERE run_id=?", parent.id);
+  it("does not extend the parent's clock when no explicit deadline was recorded", async () => {
     await patchParent({ deadlineAt: null });
     const child = await start();
     expect(child.deadlineAt).toBe(parent.createdAt + parent.config.timeoutSeconds * 1000);
-    expect((await execution.runContext("agent", child)).insightStatus).toBe("legacy/none");
+    expect((await execution.runContext("agent", child)).insights).toEqual((await execution.runContext("agent", parent)).insights);
+  });
+
+  it("rejects missing admitted snapshots without creating a child", async () => {
+    await database.documents((tx) => tx.retireDoc(runContextDocuments, runContextKey("agent", parent.id)));
+    await expect(start()).rejects.toThrow("snapshot");
+    expect(await database.documents((tx) => readSubagentRuns(tx, "agent"))).toHaveLength(1);
+    expect(host.dispatch).not.toHaveBeenCalled();
   });
 
   it("rolls back a child admission when its context cannot be persisted", async () => {
-    await database.exec("CREATE TRIGGER reject_child_context BEFORE INSERT ON hv_subagent_run_contexts WHEN NEW.run_id != 'parent' BEGIN SELECT RAISE(ABORT, 'context unavailable'); END");
+    const documents = database.documents.bind(database);
+    vi.spyOn(database, "documents").mockImplementation((action) => documents((tx) => action(new Proxy(tx, {
+      get(target, property, receiver) {
+        if (property === "doc") return (...args: unknown[]) => {
+          if (args[0] === runContextDocuments && args[1] !== runContextKey("agent", parent.id)) throw new Error("context unavailable");
+          return Reflect.apply(target.doc, target, args);
+        };
+        return Reflect.get(target, property, receiver);
+      },
+    }))));
     await expect(start()).rejects.toThrow("context unavailable");
-    expect(await db.select().from(hvSubagentRuns).all()).toHaveLength(1);
+    expect(await database.documents((tx) => readSubagentRuns(tx, "agent"))).toHaveLength(1);
     expect(host.dispatch).not.toHaveBeenCalled();
     expect(host.dispatchDeferred).not.toHaveBeenCalled();
   });

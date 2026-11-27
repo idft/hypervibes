@@ -1,17 +1,14 @@
-import { eq } from "drizzle-orm";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { EncryptionKeySetting } from "../config.js";
-import { hvAgents } from "../db/agent-schema.js";
-import { hvUsers } from "../db/auth-schema.js";
+import { deleteAgent, insertAgent } from "../db/agent-schema.js";
 import { openDatabase } from "../db/database.js";
-import { hvGateways, type GatewayRow } from "../db/gateway-schema.js";
-import { migrateApplication } from "../db/migrations.js";
+
 import { applicationDatabase, SharedDatabase } from "../db/shared-database.js";
-import { bindGatewayChat, decryptGatewayToken, deleteGateway, gatewayStatus, getGateway, hashBotToken, listGateways, saveGatewayToken } from "./gateway-store.js";
+import { bindGatewayChat, decryptGatewayToken, deleteAgentGateways, deleteGateway, gatewayStatus, getGateway, hashBotToken, listGateways, saveGatewayToken } from "./gateway-store.js";
 
 const key: EncryptionKeySetting = { id: "primary", bytes: new Uint8Array(createHash("sha256").update("test-gateway-key").digest()) };
 const otherKey: EncryptionKeySetting = { id: "rotated", bytes: key.bytes };
@@ -23,10 +20,8 @@ describe("gateway storage", () => {
   beforeEach(() => {
     directory = mkdtempSync(join(tmpdir(), "hv-gateways-"));
     const connection = openDatabase(join(directory, "test.sqlite"));
-    migrateApplication(connection);
     database = new SharedDatabase(connection);
     db = applicationDatabase(database);
-    void db.insert(hvUsers).values({ id: "owner", name: "Owner", email: "owner@example.test" }).run();
   });
   afterEach(async () => {
     await database.close();
@@ -35,7 +30,11 @@ describe("gateway storage", () => {
 
   async function seedAgent(id = randomUUID()) {
     const now = Date.now();
-    await db.insert(hvAgents).values({ id, userId: "owner", name: "Agent", creationRequestId: randomUUID(), createdAt: now, updatedAt: now }).run();
+    await db.documents((tx) => insertAgent(tx, {
+      id, userId: "owner", name: "Agent", creationRequestId: randomUUID(), createdAt: now, updatedAt: now,
+      state: "ready", enabled: true, conversationId: null, initialProvider: null, initialModelId: null,
+      error: null, tradingAccountAddress: null,
+    }));
     return id;
   }
 
@@ -96,9 +95,46 @@ describe("gateway storage", () => {
   it("cascades gateway rows when the owning agent is deleted", async () => {
     const agentId = await seedAgent();
     await saveGatewayToken(db, key, agentId, "telegram", "bot-token-value", "my_bot");
-    await db.delete(hvAgents).where(eq(hvAgents.id, agentId)).run();
+    await db.documents(async (tx) => {
+      await deleteAgentGateways(tx, agentId);
+      await deleteAgent(tx, agentId);
+    });
     expect(await listGateways(db, "telegram")).toEqual([]);
     expect(gatewayStatus(undefined)).toEqual({ hasToken: false, connected: false, botUsername: null, chatId: null, chatUsername: null });
+  });
+
+  it("serializes competing token claims without retaining the rejected gateway", async () => {
+    const first = await seedAgent();
+    const second = await seedAgent();
+    const results = await Promise.allSettled([
+      saveGatewayToken(db, key, first, "telegram", "shared-token", "my_bot"),
+      saveGatewayToken(db, key, second, "telegram", "shared-token", "my_bot"),
+    ]);
+    expect(results.map((result) => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(await listGateways(db, "telegram")).toHaveLength(1);
+  });
+
+  it("does not reserve a token when the gateway already exists", async () => {
+    const first = await seedAgent();
+    const second = await seedAgent();
+    await saveGatewayToken(db, key, first, "telegram", "first-token", "my_bot");
+    await expect(saveGatewayToken(db, key, first, "telegram", "second-token", "other_bot")).rejects.toThrow();
+    await saveGatewayToken(db, key, second, "telegram", "second-token", "other_bot");
+    expect(await listGateways(db, "telegram")).toHaveLength(2);
+  });
+
+  it("persists tokens, bindings and uniqueness across reopen", async () => {
+    const first = await seedAgent();
+    const second = await seedAgent();
+    await saveGatewayToken(db, key, first, "telegram", "persisted-token", "my_bot");
+    await bindGatewayChat(db, first, "telegram", 42, "operator");
+    await database.close();
+    database = new SharedDatabase(openDatabase(join(directory, "test.sqlite")));
+    db = applicationDatabase(database);
+    const row = await getGateway(db, first, "telegram");
+    expect(row?.chatId).toBe(42);
+    expect(decryptGatewayToken(key, row!)).toBe("persisted-token");
+    await expect(saveGatewayToken(db, key, second, "telegram", "persisted-token", "my_bot")).rejects.toThrow("already linked");
   });
 
   it("stores one gateway row per agent and type", async () => {
@@ -106,8 +142,8 @@ describe("gateway storage", () => {
     await saveGatewayToken(db, key, agentId, "telegram", "token-one", "my_bot");
     // Re-adding for the same agent must not silently duplicate; the store only inserts.
     await expect(saveGatewayToken(db, key, agentId, "telegram", "token-two", "my_bot")).rejects.toThrow();
-    const rows = await db.select().from(hvGateways).all();
+    const rows = await listGateways(db, "telegram");
     expect(rows).toHaveLength(1);
-    expect((rows[0] as GatewayRow).botUsername).toBe("my_bot");
+    expect(rows[0]?.botUsername).toBe("my_bot");
   });
 });

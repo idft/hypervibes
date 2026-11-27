@@ -3,7 +3,7 @@ import { reference } from "./memory-contracts.js";
 import { array, fields, integer, text, unique } from "./validation.js";
 
 export type InsightScope = { kind: "agent" } | { kind: "worker"; subagentId: string };
-export interface InsightSnapshot { scope: InsightScope; version: number; content: string }
+export type InsightSnapshot = { scope: InsightScope; version: number; content: string }
 export interface InsightMutation {
   scope: InsightScope; content: string; reason: string; evidenceRefs: string[]; expectedVersion?: number;
 }

@@ -1,14 +1,16 @@
 import type { Harness } from "@earendil-works/pi-durable";
-import { eq } from "drizzle-orm";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Check } from "typebox/value";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDatabase } from "../db/database.js";
-import { migrateApplication } from "../db/migrations.js";
-import { applicationDatabase, SharedDatabase } from "../db/shared-database.js";
-import { hvSubagentRuns, hvSubagents } from "../db/subagent-schema.js";
+import { SharedDatabase } from "../db/shared-database.js";
+import { putSubagentDefinition, putSubagentRun, SubagentDefinitionDoc, SubagentRunDoc } from "./subagent-documents.js";
+import { subagentInput } from "./subagent-input.js";
+import { workerTriggers } from "./worker-triggers.js";
+import { memoryDocuments } from "../memory/documents.js";
+import { copyDocumentValue } from "../db/document-value.js";
 import type { ExecutionContextService } from "./execution-context.js";
 import { inspectRun, listRuns, RunListInputSchema, RunListResultSchema, RunReadResultSchema } from "./run-inspection.js";
 
@@ -21,25 +23,27 @@ describe("background task run inspection", () => {
   const execution = { runContext } as unknown as ExecutionContextService;
   beforeEach(async () => {
     directory = mkdtempSync(join(tmpdir(), "hv-run-inspection-"));
-    const connection = openDatabase(join(directory, "app.sqlite")); migrateApplication(connection);
-    database = new SharedDatabase(connection); vi.clearAllMocks();
-    await database.exec(`INSERT INTO hv_users(id,name,email) VALUES ('owner','Owner','owner@example.test');
-      INSERT INTO hv_agents(id,user_id,name,creation_request_id,created_at,updated_at) VALUES ('a','owner','A','a',1,1),('b','owner','B','b',1,1);
-      INSERT INTO hv_subagents(id,agent_id,kind,name,instructions,provider,model_id,tools,created_at,updated_at) VALUES
-        ('worker-a','a','worker','A','Observe','faux','faux','[]',1,1),('worker-b','b','worker','B','Observe','faux','faux','[]',1,1);`);
+    database = new SharedDatabase(openDatabase(join(directory, "app.sqlite"))); vi.clearAllMocks();
+    await database.documents(async (tx) => {
+      for (const agentId of ["a", "b"]) await putSubagentDefinition(tx, { ...subagentInput({ name: agentId, instructions: "Observe", provider: "faux", modelId: "faux", tools: [], description: "", thinkingLevel: "", schedule: "", enabled: true, delegatable: true, persistent: false, delaySeconds: 0, completion: "save", timeoutSeconds: 900 }), id: `worker-${agentId}`, triggers: workerTriggers(undefined), agentId, kind: "worker", archived: false, templateOrigin: null, conversationId: null, nextRunAt: null, createdAt: 1, updatedAt: 1 });
+    });
     await run("parent-1"); await run("child-1", "parent-1");
     await run("parent-2"); await run("child-2", "parent-2");
     await run("parent-3"); await run("child-3", "parent-3");
     await run("foreign-parent", null, "b"); await run("foreign-child", "foreign-parent", "b");
-    await database.exec("INSERT INTO hv_memories(agent_id,number,kind,topic,summary,content,payload,created_at,producer_subagent_id,source_run_id) VALUES ('a',1,'decision','test','Child publication','Content','{}',1,'worker-a','child-1')");
+    await database.documents(async (tx) => {
+      (await tx.doc(memoryDocuments, "a", null)).publications.push({ number: 1, status: "active", kind: "decision", topic: "test", instrument: null, interval: null, summary: "Child publication", content: "Content", payload: "{}", created_at: 1, evidence_as_of: null, valid_until: null, producer_subagent_id: "worker-a", source_run_id: "child-1", conversation_id: null, tool_task_id: null, links: [], artifactIds: [], retracted_at: null, retraction_reason: null });
+    });
   });
   afterEach(async () => { await database.close(); rmSync(directory, { recursive: true, force: true }); });
   async function run(id: string, parentRunId: string | null = null, agentId = "a") {
-    const db = applicationDatabase(database), subagentId = `worker-${agentId}`;
-    const config = (await db.select().from(hvSubagents).where(eq(hvSubagents.id, subagentId)).get())!;
-    await db.insert(hvSubagentRuns).values({ id, agentId, subagentId, requestId: id, parentRunId, childLabel: parentRunId ? `Label ${id}` : null, instrument: parentRunId ? "BTC" : null, startHash: parentRunId ? "private-replay-hash" : null, source: "manual", task: `Task ${id}`, config, status: "completed", phase: "settled", deadlineAt: 9000, deliveredAt: parentRunId ? 2000 : null, result: `Result ${id}`, createdAt: 1000, finishedAt: 1500 });
+    await database.documents(async (tx) => {
+      const subagentId = `worker-${agentId}`;
+      const config = (await tx.doc(SubagentDefinitionDoc, subagentId, null)).value!;
+      await putSubagentRun(tx, { id, agentId, subagentId, requestId: id, parentRunId, childLabel: parentRunId ? `Label ${id}` : null, instrument: parentRunId ? "BTC" : null, startHash: parentRunId ? "private-replay-hash" : null, source: "manual", task: `Task ${id}`, config, status: "completed", phase: "settled", deadlineAt: 9000, deliveredAt: parentRunId ? 2000 : null, result: `Result ${id}`, createdAt: 1000, finishedAt: 1500, reportedAt: null, conversationId: null, taskId: null });
+    });
   }
-  async function saved(id: string) { return (await applicationDatabase(database).select().from(hvSubagentRuns).where(eq(hvSubagentRuns.id, id)).get())!; }
+  async function saved(id: string) { return database.documents(async (tx) => copyDocumentValue((await tx.doc(SubagentRunDoc, id, null)).value!)); }
 
   it("defaults to top-level history and keeps pagination stable with interleaved children", async () => {
     const first = await listRuns(database, "a", { ...window, limit: 2 });
@@ -89,7 +93,9 @@ describe("background task run inspection", () => {
   });
 
   it("retains background result inputs inside the assignment activity boundary", async () => {
-    await database.run("UPDATE hv_subagent_runs SET conversation_id=7 WHERE id IN ('parent-1','parent-2')");
+    await database.documents(async (tx) => {
+      for (const id of ["parent-1", "parent-2"]) (await tx.doc(SubagentRunDoc, id, null)).value!.conversationId = 7;
+    });
     const current = await saved("parent-1");
     const entries = [{ id: 10, kind: "pi.user", model: [] }, { id: 20, kind: "pi.user", model: [], text: "Background task results" }, { id: 21, kind: "pi.assistant", model: [] }, { id: 30, kind: "pi.user", model: [], text: "NEXT assignment" }];
     const tx = {

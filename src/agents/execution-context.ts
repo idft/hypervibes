@@ -1,6 +1,8 @@
 import type { Context } from "@earendil-works/chord";
-import { LiveDoc, ToolTask, type ContextEdit, type ConversationId, type EntryId, type Harness, type ToolExecutionApi } from "@earendil-works/pi-durable";
-import type { SqliteExecutor } from "@earendil-works/pi-durable/storage/sqlite";
+import { LiveDoc, ToolTask, type ContextEdit, type ConversationId, type EntryId, type Harness, type ToolExecutionApi, type Tx } from "@earendil-works/pi-durable";
+import { copyDocumentValue } from "../db/document-value.js";
+import { runContextDocuments, runContextKey } from "../db/execution-schema.js";
+import { readSubagentDefinitions, readSubagentRuns, SubagentDefinitionDoc, SubagentRunDoc } from "./subagent-documents.js";
 import type { SharedDatabase } from "../db/shared-database.js";
 import type { SubagentRow, SubagentRun } from "../db/subagent-schema.js";
 import { InsightService } from "../memory/insight-service.js";
@@ -30,7 +32,7 @@ export class ExecutionContextService {
   unbind(agentId: string) { this.bindings.delete(agentId); }
 
   /** Snapshots current insights and renders the exact run instructions. */
-  async snapshotRunTx(tx: SqliteExecutor, run: SubagentRun) {
+  async snapshotRunTx(tx: Tx, run: SubagentRun) {
     const agent = await this.insights.snapshotTx(tx, run.agentId, { kind: "agent" });
     const worker = await this.insights.snapshotTx(tx, run.agentId, { kind: "worker", subagentId: run.subagentId });
     const instructions = `${workerInstructions(run.config)}\n\n${renderInsightSections(agent, worker)}`;
@@ -38,16 +40,16 @@ export class ExecutionContextService {
     const context: RunContext = { version: 2, instructions, insights: { agent, worker }, insightStatus: "snapshot" };
     const serialized = JSON.stringify(context);
     if (serialized.length > 120000) throw new AgentError("Assignment context exceeds its storage bound; consolidate instructions/insights");
-    await tx.run("INSERT INTO hv_subagent_run_contexts(agent_id,run_id,context) VALUES (?,?,?)", run.agentId, run.id, serialized);
+    const saved = await tx.doc(runContextDocuments, runContextKey(run.agentId, run.id), null);
+    if (saved.context) throw new AgentError("Assignment context is already frozen", 409);
+    saved.context = context;
     return context;
   }
-  private async runContextTx(tx: SqliteExecutor, agentId: string, runId: string): Promise<RunContext | null> {
-    const saved = await tx.get<{ context: string }>("SELECT context FROM hv_subagent_run_contexts WHERE agent_id=? AND run_id=?", agentId, runId);
-    return saved ? JSON.parse(saved.context) as RunContext : null;
-  }
   async runContext(agentId: string, run: SubagentRun): Promise<RunContext> {
-    return await this.db.transaction((tx) => this.runContextTx(tx, agentId, run.id))
-      ?? { version: 2, instructions: run.status === "skipped" ? "No instructions were injected: this assignment was skipped before admission." : workerInstructions(run.config), insights: null, insightStatus: run.status === "skipped" ? "not_admitted" : "legacy/none" };
+    const saved = await this.db.documents(async (tx) => copyDocumentValue((await tx.doc(runContextDocuments, runContextKey(agentId, run.id), null)).context));
+    if (saved) return saved;
+    if (run.status === "skipped") return { version: 2, instructions: "No instructions were injected: this assignment was skipped before admission.", insights: null, insightStatus: "not_admitted" };
+    throw new AgentError("Assignment context is unavailable", 503);
   }
 
   /** A root response gets Agent-wide guidance once, independent of its input
@@ -61,7 +63,7 @@ export class ExecutionContextService {
     const previous = await harness.snapshot(OrchestratorInsightsDoc, root, context);
     if (previous?.input === input) return previous.instructions;
 
-    // Never nest application SQL and Durable commits. An unavailable advisory
+    // Never nest application and agent Durable commits. An unavailable advisory
     // document is explicit and fixed for this response, not stale/empty guidance.
     let instructions: string;
     try { instructions = renderInsightSections(await this.insights.current(agentId, { kind: "agent" })); }
@@ -106,13 +108,13 @@ export class ExecutionContextService {
     if (!binding) throw new AgentError("Execution binding unavailable", 503);
     let runId: string | null = null, config: SubagentRow;
     if (api.conversationId === binding.root) {
-      const root = await this.db.get<{ id: string }>("SELECT id FROM hv_subagents WHERE agent_id=? AND kind='orchestrator'", agentId);
+      const root = await this.db.documents(async (tx) => copyDocumentValue((await readSubagentDefinitions(tx, agentId)).find((row) => row.kind === "orchestrator")));
       if (!root) throw new AgentError("Root configuration unavailable", 503);
       config = await this.definition(agentId, root.id);
     } else {
       const assistant = await this.assistantEntry(api, context);
-      const runs = await this.db.all<{ id: string; config: string }>("SELECT id,config FROM hv_subagent_runs WHERE agent_id=? AND conversation_id=? ORDER BY created_at DESC,id DESC LIMIT 100", agentId, api.conversationId);
-      let matched: { id: string; config: string; entry: number } | undefined;
+      const runs = await this.db.documents(async (tx) => copyDocumentValue((await readSubagentRuns(tx, agentId)).filter((run) => run.conversationId === api.conversationId)));
+      let matched: { id: string; config: SubagentRow; entry: number } | undefined;
       const conversation = await binding.harness.conversation(api.conversationId, context);
       await conversation?.commit(async (tx) => {
         for (const run of runs) {
@@ -121,7 +123,7 @@ export class ExecutionContextService {
         }
       }, context);
       if (!matched) throw new AgentError("Tool execution has no resolvable application identity", 403);
-      config = JSON.parse(matched.config) as SubagentRow;
+      config = matched.config;
       runId = matched.id;
     }
     const actor: MemoryActor = { agentId, userId: null, subagentId: config.id, runId, conversationId: api.conversationId, toolTaskId: api.taskId };
@@ -145,13 +147,9 @@ export class ExecutionContextService {
     throw new AgentError("Cannot resolve tool assignment ancestry", 403);
   }
   private async definition(agentId: string, id: string): Promise<SubagentRow> {
-    const row = await this.db.get<Record<string, unknown>>("SELECT * FROM hv_subagents WHERE agent_id=? AND id=?", agentId, id);
-    if (!row) throw new AgentError("Subagent not found", 404);
-    const result: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(row)) result[key.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase())] = value;
-    for (const key of ["enabled", "archived", "delegatable", "persistent"]) result[key] = Boolean(result[key]);
-    for (const key of ["tools", "templateOrigin", "triggers"]) if (typeof result[key] === "string") result[key] = JSON.parse(result[key]);
-    return result as unknown as SubagentRow;
+    const row = await this.db.documents(async (tx) => copyDocumentValue((await tx.doc(SubagentDefinitionDoc, id, null)).value));
+    if (!row || row.agentId !== agentId) throw new AgentError("Subagent not found", 404);
+    return row;
   }
   /** Operator actor for authenticated UI memory/insight edits. */
   operator(agentId: string, userId: string): MemoryActor {
@@ -163,20 +161,20 @@ export class ExecutionContextService {
     const tools = await this.actorTools(tx, actor);
     if (!tools.includes(capability)) throw new AgentError("Tool permission not selected for this assignment", 403);
     if (targetWorkerId) {
-      const target = await tx.get<{ kind: string }>("SELECT kind FROM hv_subagents WHERE agent_id=? AND id=?", actor.agentId, targetWorkerId);
-      if (!target || target.kind !== "worker") throw new AgentError("Insight target is not a worker in this Agent", 403);
+      const target = (await tx.doc(SubagentDefinitionDoc, targetWorkerId, null)).value;
+      if (!target || target.agentId !== actor.agentId || target.kind !== "worker") throw new AgentError("Insight target is not a worker in this Agent", 403);
     }
   };
   /** Revalidates saved identity and returns the effective tool selection. */
-  private async actorTools(tx: SqliteExecutor, actor: MemoryActor): Promise<string[]> {
+  private async actorTools(tx: Tx, actor: MemoryActor): Promise<string[]> {
     if (!actor.subagentId) throw new AgentError("Unverified actor", 403);
     if (actor.runId) {
-      const run = await tx.get<{ status: string; conversation_id: number | null; subagent_id: string; config: string }>("SELECT status,conversation_id,subagent_id,config FROM hv_subagent_runs WHERE agent_id=? AND id=?", actor.agentId, actor.runId);
-      if (!run || run.subagent_id !== actor.subagentId || !["queued", "running"].includes(run.status) || (run.conversation_id !== null && run.conversation_id !== actor.conversationId)) throw new AgentError("Run is no longer active or does not match execution", 409);
-      return (JSON.parse(run.config) as SubagentRow).tools;
+      const run = (await tx.doc(SubagentRunDoc, actor.runId, null)).value;
+      if (!run || run.agentId !== actor.agentId || run.subagentId !== actor.subagentId || !["queued", "running"].includes(run.status) || (run.conversationId !== null && run.conversationId !== actor.conversationId)) throw new AgentError("Run is no longer active or does not match execution", 409);
+      return run.config.tools;
     }
-    const orchestrator = await tx.get<{ tools: string }>("SELECT tools FROM hv_subagents WHERE agent_id=? AND id=? AND kind='orchestrator' AND archived=0", actor.agentId, actor.subagentId);
-    if (!orchestrator) throw new AgentError("Invalid root producer", 403);
-    return JSON.parse(orchestrator.tools) as string[];
+    const orchestrator = (await tx.doc(SubagentDefinitionDoc, actor.subagentId, null)).value;
+    if (!orchestrator || orchestrator.agentId !== actor.agentId || orchestrator.kind !== "orchestrator" || orchestrator.archived) throw new AgentError("Invalid root producer", 403);
+    return orchestrator.tools;
   }
 }

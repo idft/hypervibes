@@ -6,8 +6,8 @@ import { randomUUID } from "node:crypto";
 import { AgentError } from "../agents/agent-input.js";
 import type { EncryptionKeySetting } from "../config.js";
 import type { ApplicationDatabase } from "../db/shared-database.js";
-import { hvInstallation } from "../db/provider-schema.js";
-import { SqliteCredentials } from "./credential-store.js";
+import { installation } from "../db/provider-schema.js";
+import { DocumentCredentials } from "./credential-store.js";
 import { ollamaCloudProvider } from "./ollama-cloud.js";
 
 export interface ModelChoice extends ModelRef {
@@ -31,7 +31,7 @@ interface LoginAttempt {
   listeners: Set<(view: LoginView) => void>;
   answer?: (value: string) => void; timer: ReturnType<typeof setTimeout>; done: Promise<void>;
 }
-interface UserModels { models: Models; credentials: SqliteCredentials }
+interface UserModels { models: Models; credentials: DocumentCredentials }
 export interface ProviderServiceOptions { providers?: () => Provider[] }
 
 /** Every provider a user can connect, with their own live-refreshed catalog. */
@@ -48,8 +48,11 @@ export class ProviderService {
   onChanged: (userId: string) => Promise<void> = async () => {};
   constructor(private readonly db: ApplicationDatabase, private readonly key: EncryptionKeySetting | undefined, private readonly options: ProviderServiceOptions = {}) {}
   async initialize() {
-    await this.db.insert(hvInstallation).values({ id: 1, deviceId: randomUUID() }).onConflictDoNothing().run();
-    this.deviceId = (await this.db.select().from(hvInstallation).get())!.deviceId;
+    this.deviceId = await this.db.documents(async (tx) => {
+      const identity = await tx.doc(installation);
+      if (!identity.deviceId) identity.deviceId = randomUUID();
+      return identity.deviceId;
+    });
   }
   private admit() { if (this.stopping) throw new AgentError("Provider service is shutting down", 503); }
   private user(userId: string): Promise<UserModels> {
@@ -57,7 +60,7 @@ export class ProviderService {
     let pending = this.users.get(userId);
     if (!pending) {
       pending = (async () => {
-        const credentials = new SqliteCredentials(this.db, userId, this.key);
+        const credentials = new DocumentCredentials(this.db, userId, this.key);
         const models = createModels({ credentials, modelsStore: credentials.catalogStore(), authContext: {
           env: async () => undefined, fileExists: async () => false,
         } });

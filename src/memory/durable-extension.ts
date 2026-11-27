@@ -1,3 +1,4 @@
+import { memoryDocuments } from "./documents.js";
 import { Type, type Static } from "typebox";
 import { defineExtension, defineTool, section } from "@earendil-works/pi-durable";
 import type { ExecutionContextService } from "../agents/execution-context.js";
@@ -39,7 +40,7 @@ export function createMemoryExtension(agentId: string, execution: ExecutionConte
     defineTool({ name: "research_decisions", description: "Bounded decision audit for one explicit time window. Use research_journal separately for trade coverage. Maximum 50 per page and 20 pages per review.", parameters: Type.Object({ start: Type.Integer({ minimum: 0 }), end: Type.Integer({ minimum: 1 }), beforeNumber: Type.Optional(Type.Integer({ minimum: 1 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })) }, { additionalProperties: false }), structuredOutputSchema: Type.Object({ items: Type.Array(Type.Object({ ref: schema.Ref, instrument: Type.Union([Type.String(), Type.Null()]), summary: Type.String(), createdAt: Type.Integer() }), { maxItems: 50 }), nextBeforeNumber: Type.Union([Type.Integer(), Type.Null()]), coverage: Type.String() }), replay: "safe", execute: async (args) => {
       const start = timestamp(args.start), end = timestamp(args.end);
       if (end <= start || end - start > 90 * 86400_000) throw new Error("Use a positive review window of at most 90 days");
-      const rows = await db.all<{ number: number; instrument: string | null; summary: string; created_at: number }>("SELECT number,instrument,summary,created_at FROM hv_memories WHERE agent_id=? AND kind='decision' AND created_at>=? AND created_at<? AND number<? ORDER BY number DESC LIMIT ?", agentId, start, end, args.beforeNumber ?? Number.MAX_SAFE_INTEGER, (args.limit ?? 25) + 1);
+      const rows = await db.documents(async tx => (await tx.doc(memoryDocuments,agentId,null)).publications.filter(row => row.kind === "decision" && row.created_at >= start && row.created_at < end && row.number < (args.beforeNumber ?? Number.MAX_SAFE_INTEGER)).sort((a,b) => b.number-a.number).slice(0,(args.limit ?? 25)+1));
       const items = rows.slice(0, args.limit ?? 25).map((row) => ({ ref: `m${row.number}`, instrument: row.instrument, summary: row.summary, createdAt: row.created_at }));
       return jsonResult({ items, nextBeforeNumber: rows.length > (args.limit ?? 25) ? rows[(args.limit ?? 25) - 1]!.number : null, coverage: "Local decisions only; fills and exchange outcomes are audited through research_journal and order tools." });
     } }),

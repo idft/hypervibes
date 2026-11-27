@@ -1,8 +1,17 @@
-import { sql } from "drizzle-orm";
+import { defineDocFamily, type Tx } from "@earendil-works/pi-durable";
 import type { RunContext } from "../agents/execution-context-contracts.js";
-import { check, foreignKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
-import { hvSubagentRuns } from "./subagent-schema.js";
 
-export const hvSubagentRunContexts = sqliteTable("hv_subagent_run_contexts", {
-  agentId: text("agent_id").notNull(), runId: text("run_id").primaryKey(), context: text("context", { mode: "json" }).$type<RunContext>().notNull(),
-}, (t) => [foreignKey({ columns: [t.agentId, t.runId], foreignColumns: [hvSubagentRuns.agentId, hvSubagentRuns.id] }).onDelete("cascade"), check("hv_run_context_bound", sql`length(${t.context}) <= 120000`)]);
+/** Immutable admission snapshot, stored with the application domain. */
+export const runContextDocuments = defineDocFamily<{ context: RunContext | null }, null>({
+  kind: "hv.run-context", version: 1, scope: "session", family: true,
+  initial: () => ({ context: null }), checkpointWhen: () => true,
+});
+
+/** Call before deleting the agent run index, in the same application commit. */
+export async function deleteExecutionContexts(tx: Tx, agentId: string, runIds: readonly string[]): Promise<void> {
+  for (const runId of runIds) await tx.retireDoc(runContextDocuments, runContextKey(agentId, runId));
+}
+
+export function runContextKey(agentId: string, runId: string): string {
+  return JSON.stringify([agentId, runId]);
+}

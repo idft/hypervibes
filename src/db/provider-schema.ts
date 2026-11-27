@@ -1,18 +1,14 @@
-import { blob, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
-import { hvUsers } from "./auth-schema.js";
+import { defineDoc, defineDocFamily } from "@earendil-works/pi-durable";
 
-export const hvProviderConnections = sqliteTable("hv_provider_connections", {
-  userId: text("user_id").notNull().references(() => hvUsers.id, { onDelete: "cascade" }),
-  providerId: text("provider_id").notNull(),
-  authType: text("auth_type", { enum: ["api_key", "oauth"] }).notNull(),
-  ciphertext: blob("ciphertext", { mode: "buffer" }).notNull(),
-  keyId: text("key_id").notNull(),
-  catalog: text("catalog"),
-  updatedAt: integer("updated_at").notNull(),
-}, (table) => [primaryKey({ columns: [table.userId, table.providerId] })]);
-
-/** Stable installation identity required by the OpenAI OAuth registration flow. */
-export const hvInstallation = sqliteTable("hv_installation", {
-  id: integer("id").primaryKey(),
-  deviceId: text("device_id").notNull(),
+export type ProviderConnection = {
+  providerId: string; authType: "api_key" | "oauth"; ciphertext: string;
+  keyId: string; catalog: string | null; updatedAt: number;
+};
+export const providerConnections = defineDocFamily<{ connections: Record<string, ProviderConnection> }, null>({
+  kind: "providers.connections", version: 1, scope: "session", family: true,
+  initial: () => ({ connections: {} }), checkpointWhen: () => true,
+});
+export const installation = defineDoc<{ deviceId: string }>({
+  kind: "providers.installation", version: 1, scope: "session",
+  initial: () => ({ deviceId: "" }), checkpointWhen: () => true,
 });
