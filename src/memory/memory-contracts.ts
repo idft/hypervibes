@@ -1,4 +1,4 @@
-import type { JsonValue } from "@earendil-works/chord";
+import type { JsonValue } from "@earendil-works/chord/json";
 import { AgentError } from "../agents/agent-input.js";
 import { candleIntervals } from "../agents/candle-intervals.js";
 import { array, choice, fields, integer, object, text, unique } from "./validation.js";

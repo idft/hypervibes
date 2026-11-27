@@ -1,4 +1,4 @@
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import { LiveDoc, ToolTask, type ContextEdit, type ConversationId, type EntryId, type Harness, type ToolExecutionApi, type Tx } from "@earendil-works/pi-durable";
 import { copyDocumentValue } from "../db/document-value.js";
 import { runContextDocuments, runContextKey } from "../db/execution-schema.js";

@@ -2,7 +2,7 @@ import { copyDocumentValue } from "../../db/document-value.js";
 import { getAgent } from "../../db/agent-schema.js";
 import { orderDocuments } from "./order-store.js";
 import { ApiRequestError, ExchangeClient, InfoClient, type HttpTransport } from "@nktkas/hyperliquid";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { ExecutionContextService } from "../../agents/execution-context.js";
 import { TradeAdmissionService, type OrderExecutionHandle } from "./trade-admission.js";

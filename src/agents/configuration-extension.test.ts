@@ -1,5 +1,5 @@
 import { seedUsers } from "./document-test-fixtures.js";
-import type { JsonValue } from "@earendil-works/chord";
+import type { JsonValue } from "@earendil-works/chord/json";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { Harness, type Registry } from "@earendil-works/pi-durable";

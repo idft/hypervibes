@@ -886,13 +886,17 @@ describe("subagent definitions, execution and scheduling", () => {
     faux = fauxProvider({ tokensPerSecond: 1 }); models.setProvider(faux.provider);
     const agent = await createAgent(), worker = await createWorker(agent.id, { timeoutSeconds: 30 });
     faux.setResponses([fauxAssistantMessage("Work interrupted before its deadline."), fauxAssistantMessage("Must not resume stale work")]);
-    const run = await runtime.agents.subagents.run("owner", agent.id, worker.id, "Expire during downtime", randomUUID());
+    await runtime.agents.subagents.run("owner", agent.id, worker.id, "Expire during downtime", randomUUID());
     await vi.waitFor(() => expect(faux.state.callCount).toBe(1));
-    await patchRun(run.id, { createdAt: Date.now() - 31000, deadlineAt: Date.now() - 1000 });
-    await runtime.close(AbortSignal.abort()); runtime = await createRuntime(config(), options());
+    await runtime.close(AbortSignal.abort());
+    // Advance both the host and Harness clocks, not just the application record:
+    // the runner persisted its original deadline when it admitted the input.
+    const realNow = Date.now;
+    vi.spyOn(Date, "now").mockImplementation(() => realNow() + 31_000);
+    runtime = await createRuntime(config(), options());
     expect(faux.state.callCount).toBe(1); runtime.start();
     await vi.waitFor(async () => expect((await detail(agent.id, worker.id)).runs[0]?.status).toBe("failed"));
-    expect((await detail(agent.id, worker.id)).runs[0]?.result).toContain("expired"); expect(faux.state.callCount).toBe(1);
+    expect((await detail(agent.id, worker.id)).runs[0]?.result).toContain("30-second time limit"); expect(faux.state.callCount).toBe(1);
   }, 15000);
 
   it("recovers unfinished work only after host start without duplicating the run", async () => {

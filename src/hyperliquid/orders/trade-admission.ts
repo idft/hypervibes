@@ -1,6 +1,6 @@
 import { copyDocumentValue } from "../../db/document-value.js";
 import { OrderStore, orderDocuments } from "./order-store.js";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { InfoClient } from "@nktkas/hyperliquid";
 import type { SharedDatabase } from "../../db/shared-database.js";

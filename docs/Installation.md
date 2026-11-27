@@ -15,6 +15,11 @@ A fresh database does not cancel live exchange orders or close positions. Stop
 the old Agents and reconcile outstanding orders with Hyperliquid before you
 let a new Agent trade the same account.
 
+If you already use the document-based version, stop the app and back up its
+database and `config.json` before updating. Do not open a profile written by
+Pi Durable 1.7 with the older 1.5 runtime. Restore the pre-upgrade backup if
+you need to roll back.
+
 ## NPX
 
 NPX is the quickest way to run HyperVibes on your own computer. Install

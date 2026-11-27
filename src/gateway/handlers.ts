@@ -1,5 +1,5 @@
 import { awaitWithContext, BACKGROUND_CONTEXT as context, withAbortSignal } from "@earendil-works/chord/context";
-import type { JsonValue } from "@earendil-works/chord";
+import type { JsonValue } from "@earendil-works/chord/json";
 import type { Submission } from "@earendil-works/pi-durable";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";

@@ -2,7 +2,7 @@ import { withAbortSignal } from "@earendil-works/chord/context";
 import { Type } from "typebox";
 import { CodemodeSandbox, parseCodemodeSource, type CodemodeRunOptions } from "@earendil-works/pi-codemode";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
-import { defineExtension, defineTool, section } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, section, type NestedToolCall, type NestedToolExecutionResult } from "@earendil-works/pi-durable";
 import type { SharedDatabase } from "../db/shared-database.js";
 import type { HyperliquidService } from "../hyperliquid/service.js";
 import type { RiskSettingsService } from "../hyperliquid/orders/risk-settings.js";
@@ -82,7 +82,7 @@ export class ResearchService {
       defineTool({ name: "artifact_retention", description: "Retain/pin an artifact or give it a new seven-day expiry. Does not modify content.", parameters: Type.Object({ id, retained: Type.Boolean() }, object), structuredOutputSchema: Type.Object({ updated: Type.Boolean() }), execute: async (args) => { await artifacts.retention(agentId, args.id, args.retained); return jsonResult({ updated: true }); } }),
       defineTool({ name: "artifact_delete", description: "Delete an artifact permanently. Refuses deletion of attachments referenced by a report; remove the report first.", parameters: Type.Object({ id }, object), structuredOutputSchema: Type.Object({ deleted: Type.Boolean() }), execute: async (args) => { await artifacts.remove(agentId, args.id); return jsonResult({ deleted: true }); } }),
     ];
-    const code = createCodemodeExtension({ sandbox: this.sandbox, models: false, namespaces: [{ name: "indicators", prefix: "indicator_", description: "Built-in and Agent-owned PineScript indicators", instructions: "Discover with indicator_list and indicator_get; use the exact input keys. Execute via await tools.indicator_run(...)." }] });
+    const code = createCodemodeExtension({ sandbox: this.sandbox, models: false });
     const original = code.tools![0]!;
     const codemode = defineTool({ ...original, description: `Run sandboxed JavaScript by passing {code: string}; the code is an async function body, with top-level await and return. No shell, imports, filesystem, direct network or timers. text(value), console.log(...) and return emit output; store(key,value) and load(key) persist JSON across scripts. ${codeUsage}`, prepareArguments: undefined, parameters: Type.Object({ code: Type.String({ maxLength: 64_000 }) }, object), execute: async (args, api, context) => {
       const key = `${agentId}:${api.conversationId}`;
@@ -99,13 +99,20 @@ export class ResearchService {
         let count = 0;
         let violation: { message: string; code: string } | undefined;
         const calls: PolicyCall[] = [];
-        const result = await original.execute({ code: source }, { ...api, executeTool: async (...params) => {
+        type CallParameters = Parameters<typeof api.executeTool>;
+        type CallOptions = Omit<CallParameters[3], "wait">;
+        function executeTool(name: CallParameters[0], args: CallParameters[1], context: CallParameters[2], options?: CallOptions & { wait?: true }): Promise<NestedToolExecutionResult>;
+        function executeTool(name: CallParameters[0], args: CallParameters[1], context: CallParameters[2], options: CallOptions & { wait: false }): Promise<NestedToolCall>;
+        async function executeTool(name: CallParameters[0], args: CallParameters[1], nestedContext: CallParameters[2], options?: CallOptions & { wait?: boolean }): Promise<NestedToolExecutionResult | NestedToolCall> {
+          // Code Mode awaits results. Detached handles would release admission
+          // before work settles and bypass the four-call concurrency limit.
+          if (options?.wait === false) throw new Error("Research Code Mode does not support detached nested calls");
           if (violation) throw new Error(violation.message);
           // Durable's cN keys are based on deterministic VM call IDs, so the
           // ceiling still applies when completed calls replay from the journal.
-          const callNumber = /^c(\d+)$/.exec(params[3]?.key ?? "");
+          const callNumber = /^c(\d+)$/.exec(options?.key ?? "");
           count++;
-          const call: PolicyCall = { id: callNumber ? Number(callNumber[1]) : count, name: params[0], args: JSON.stringify(params[1]).slice(0, 200), status: queue.saturated ? "queued" : "running" };
+          const call: PolicyCall = { id: callNumber ? Number(callNumber[1]) : count, name, args: JSON.stringify(args).slice(0, 200), status: queue.saturated ? "queued" : "running" };
           calls.push(call);
           if (count > 100 || (callNumber && Number(callNumber[1]) > 100)) violation = { message: "Code Mode nested-call limit (100) exceeded", code: "research_call_limit" };
           if (violation) {
@@ -124,7 +131,8 @@ export class ResearchService {
               if (wasQueued) await publish();
               const started = Date.now();
               try {
-                const nested = await api.executeTool(params[0], params[1], withAbortSignal(cancellation.signal, params[2]), params[3]);
+                const callContext = withAbortSignal(cancellation.signal, nestedContext);
+                const nested = await api.executeTool(name, args, callContext, { ...options, wait: true });
                 call.status = nested.isError ? "error" : "ok";
                 if (nested.isError) call.error = nested.diagnostics.filter((item) => item.severity === "error").map((item) => item.message).join("\n").slice(0, 500);
                 return nested;
@@ -139,7 +147,8 @@ export class ResearchService {
             stop(error);
             throw error;
           }
-        } }, context);
+        }
+        const result = await original.execute({ code: source }, { ...api, executeTool }, context);
         // Durable 1.3 classifies executeTool rejections as replay divergence,
         // even on a first attempt. Our known budget denials are script failures,
         // not restart evidence. Preserve other errors and genuine divergence.

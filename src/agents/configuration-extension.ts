@@ -1,7 +1,7 @@
 import { Type } from "typebox";
 import { randomUUID } from "node:crypto";
 import { defineExtension, defineTool, section, type ToolExecutionApi } from "@earendil-works/pi-durable";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import type { SharedDatabase } from "../db/shared-database.js";
 import type { AgentRow } from "../db/agent-schema.js";
 import type { SubagentRow } from "../db/subagent-schema.js";

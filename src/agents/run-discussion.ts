@@ -26,7 +26,7 @@ export async function submitRunDiscussion(child: Conversation, message: string, 
   await child.commit(async (tx) => {
     const receipt = await tx.doc(DiscussionMessage, child.id, requestId, null);
     if (receipt.hash !== null && receipt.hash !== hash) throw new AgentError("This request ID was already used with different content.", 409);
-    await child.submit(tx, { type: "input", content: message, requestId, whenBusy: "reject" });
+    await child.admit(tx, { type: "input", content: message, requestId, whenBusy: "reject" });
     receipt.hash = hash;
   }, context);
 }

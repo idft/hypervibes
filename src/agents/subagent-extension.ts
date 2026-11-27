@@ -1,5 +1,5 @@
 import { Type } from "typebox";
-import { configure, defineDocFamily, defineExtension, defineTask, defineTool, section, type AgentChange, type ConversationId, type ContextEdit, type Extension, type TaskId } from "@earendil-works/pi-durable";
+import { configure, defineDocFamily, defineExtension, defineTask, defineTool, section, type AgentChange, type ConversationId, type ContextEdit, type Extension, type TaskId, type SubmissionId, type SubmissionRecord, SubmissionSettled } from "@earendil-works/pi-durable";
 import type { ExecutionContextService } from "./execution-context.js";
 import type { MemoryActor } from "../memory/operations.js";
 import type { SubagentRow, SubagentRun } from "../db/subagent-schema.js";
@@ -34,7 +34,7 @@ interface ExecutionService {
 export const RunReceipt = defineDocFamily<{ taskId: number | null }, null>({
   kind: "hv.subagent-run", version: 1, family: true, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ taskId: null }), checkpointWhen: () => false,
 });
-type State = { phase: "start" } | { phase: "execute"; child: number; reports?: string[] } | { phase: "resume"; child: number; reports: string[] } | { phase: "report" };
+type State = { phase: "start" } | { phase: "execute"; child: number; reports?: string[] } | { phase: "resume"; child: number; reports: string[] } | { phase: "settle"; child: number; submission: number; key: string; deadline: number; reports?: string[]; legacy?: true } | { phase: "report" };
 
 export function createSubagentExtension(service: ExecutionService, agentId: string, hyperliquid: Extension, capabilities: readonly Extension[], execution: ExecutionContextService) {
   const runner = defineTask<{ runId: string; reportOnly?: boolean }, State, null>({
@@ -115,24 +115,86 @@ export function createSubagentExtension(service: ExecutionService, agentId: stri
         const reports = task.state.checkpoint.reports;
         const outcomes = reports ? (await service.childRuns(agentId, run.id)).filter((child) => reports.includes(child.id)) : [];
         const content = reports ? formatBackgroundTaskOutcomes(run.id, outcomes, run.config.tools.includes("get_subagent_run")) : anchoredTask;
-        const submission = await child.submit({ type: "input", content, requestId: reports ? `background-results:${run.id}:${[...reports].sort().join(",")}` : `assignment:${run.id}` }, context);
-        if (reports) await service.delivered(agentId, run.id, reports);
-        let cancelDeadline = () => {};
-        const deadlineReached = new Promise<null>((resolve) => {
-          cancelDeadline = runtime.setTimer(() => resolve(null), Math.max(0, deadline - runtime.now()));
-        });
-        let settled: Awaited<ReturnType<typeof submission.wait>> | null;
-        try {
-          settled = await Promise.race([submission.wait(context), deadlineReached]);
-        } finally {
-          cancelDeadline();
+        const key = reports ? `background-results:${run.id}:${[...reports].sort().join(",")}` : `assignment:${run.id}`;
+        let expiredBeforeAdmission = false;
+        await runtime.commit(async (tx) => {
+          // Queueing this commit can cross the deadline. Check on the Session
+          // line before admission, not only before preparing the input.
+          if (runtime.now() >= deadline) { expiredBeforeAdmission = true; return undefined; }
+          // A duplicate request returns its original receipt without changing
+          // notify. Keep old, unnotified submissions on a compatibility path.
+          const existing = await tx.submissionByRequest(childId, key);
+          const submission = await child.admit(tx, { type: "input", content, requestId: key, notify: { taskId: task.id, key } });
+          const legacy = existing && existing.status !== "done" && existing.status !== "unanswered" && (existing.notify?.taskId !== task.id || existing.notify.key !== key);
+          const checkpoint: Extract<State, { phase: "settle" }> = { phase: "settle", child: childId, submission, key, deadline, ...(reports ? { reports } : {}), ...(legacy ? { legacy: true } : {}) };
+          if (legacy || existing?.status === "done" || existing?.status === "unanswered") return { status: "running", checkpoint };
+          // Admission and the deadline sleep are one durable boundary. Signals
+          // delivered at or after this deadline expire, even on a late reopen.
+          return { status: "sleeping", until: deadline, signals: [SubmissionSettled.key(key)], checkpoint };
+        }, context);
+        if (expiredBeforeAdmission) {
+          await child.abort(context, { background: true });
+          await service.stopGroup(agentId, run.id);
+          await service.finish(run.id, "failed", "Assignment expired. Existing exchange orders were not cancelled.");
+          await runtime.commit(() => ({ status: "running", checkpoint: { phase: "report" } }), context);
+          return;
         }
-        if (settled === null) {
+        if (reports) await service.delivered(agentId, run.id, reports);
+      },
+      settle: async (task, runtime, context) => {
+        const run = await service.internalRun(agentId, task.input.runId);
+        const checkpoint = task.state.checkpoint;
+        const childId = checkpoint.child as ConversationId;
+        const child = (await runtime.conversation(childId, context))!;
+        if (run.status !== "queued" && run.status !== "running") {
+          await runtime.commit(() => ({ status: "running", checkpoint: { phase: "report" } }), context);
+          return;
+        }
+        if (run.phase === "settled") {
+          await child.abort(context, { background: true });
+          await service.stopGroup(agentId, run.id);
+          await service.finish(run.id, "cancelled", "Assignment stopped. Existing exchange orders were not cancelled.");
+          await runtime.commit(() => ({ status: "running", checkpoint: { phase: "report" } }), context);
+          return;
+        }
+        if (checkpoint.reports) await service.delivered(agentId, run.id, checkpoint.reports);
+        const signal = await runtime.readSignal(SubmissionSettled, checkpoint.key, context);
+        let receipt: SubmissionRecord | undefined;
+        if (signal === undefined) {
+          await runtime.commit(async (tx) => {
+            receipt = await tx.submission(checkpoint.submission as SubmissionId);
+            return undefined;
+          }, context);
+        }
+        // An accepted signal proves on-time settlement: Durable rejects a
+        // signal delivered after the atomically committed sleep's deadline.
+        let settled = signal?.kind === "value" ? signal.value : receipt?.status === "done" || receipt?.status === "unanswered" ? receipt : null;
+        let expired = signal?.kind === "expired" || (runtime.now() >= checkpoint.deadline && signal?.kind !== "value");
+        if (!expired && settled === null && checkpoint.legacy) {
+          // Only pre-upgrade pending receipts lack notify. Re-admission cannot
+          // attach it, so retain the bounded old wait for these receipts only.
+          const submission = await child.submit({ type: "input", content: "", requestId: checkpoint.key }, context);
+          let cancelDeadline = () => {};
+          const deadlineReached = new Promise<null>((resolve) => {
+            cancelDeadline = runtime.setTimer(() => resolve(null), Math.max(0, checkpoint.deadline - runtime.now()));
+          });
+          try {
+            settled = await Promise.race([submission.wait(context), deadlineReached]);
+            expired = settled === null || runtime.now() >= checkpoint.deadline;
+          } finally {
+            cancelDeadline();
+          }
+        }
+        if (!expired && settled === null) {
+          await runtime.commit(() => ({ status: "sleeping", until: checkpoint.deadline, signals: [SubmissionSettled.key(checkpoint.key)], checkpoint }), context);
+          return;
+        }
+        if (expired) {
           await child.abort(context, { background: true });
           const timeLimit = run.config.timeoutSeconds % 60 === 0 ? `${run.config.timeoutSeconds / 60}-minute` : `${run.config.timeoutSeconds}-second`;
           await service.stopGroup(agentId, run.id);
           await service.finish(run.id, "failed", run.parentRunId ? "Background task stopped at the parent assignment's fixed deadline. Existing exchange orders were not cancelled." : `Run stopped after reaching its ${timeLimit} time limit. The agent had not finished.`);
-        } else if (settled.status === "done" && settled.type === "input") {
+        } else if (settled?.status === "done" && settled.type === "input") {
           let answer = "";
           // A parent's transcript cannot see a child's entries. Read the answer
           // through the transaction, as in Durable's reporter example.
@@ -143,6 +205,16 @@ export function createSubagentExtension(service: ExecutionService, agentId: stri
           }, context);
           // An answer with children is a yield. The runner, not the model
           // generation, owns the child group and keeps the assignment active.
+          // A late wake can accept an on-time answer, but must not dispatch or
+          // resume background work after the assignment's fixed deadline.
+          const pendingChildren = runtime.now() >= checkpoint.deadline ? (await service.childRuns(agentId, run.id)).some((child) => child.deliveredAt === null || child.status === "queued" || child.status === "running") : false;
+          if (pendingChildren) {
+            await child.abort(context, { background: true });
+            await service.stopGroup(agentId, run.id);
+            await service.finish(run.id, "failed", "Assignment expired while waiting for background tasks. Existing exchange orders were not cancelled.");
+            await runtime.commit(() => ({ status: "running", checkpoint: { phase: "report" } }), context);
+            return;
+          }
           const children = await service.yieldRun(run, answer);
           if (children.length) {
             const on = children.map((child) => child.taskId as TaskId);
@@ -152,7 +224,7 @@ export function createSubagentExtension(service: ExecutionService, agentId: stri
           await service.finish(run.id, "completed", answer);
         } else {
           await service.stopGroup(agentId, run.id);
-          await service.finish(run.id, "failed", `Assignment did not complete: ${settled.status === "unanswered" ? settled.reason : "no answer"}.`);
+          await service.finish(run.id, "failed", `Assignment did not complete: ${settled?.status === "unanswered" ? settled.reason : "no answer"}.`);
         }
         await runtime.commit(() => ({ status: "running", checkpoint: { phase: "report" } }), context);
       },
@@ -187,7 +259,7 @@ export function createSubagentExtension(service: ExecutionService, agentId: stri
     abort: async (task, runtime, context) => {
       const run = await service.internalRun(agentId, task.input.runId);
       // Persistent conversations may belong to a previous, terminal runner.
-      const child = run.conversationId ?? (task.state.checkpoint.phase === "execute" || task.state.checkpoint.phase === "resume" ? task.state.checkpoint.child : null);
+      const child = run.conversationId ?? (task.state.checkpoint.phase === "execute" || task.state.checkpoint.phase === "resume" || task.state.checkpoint.phase === "settle" ? task.state.checkpoint.child : null);
       if (child !== null) await (await runtime.conversation(child as ConversationId, context))?.abort(context, { background: true });
       await service.stopGroup(agentId, run.id);
       if (run.status === "queued" || run.status === "running") await service.finish(run.id, "cancelled", "Assignment stopped. Existing exchange orders were not cancelled.");

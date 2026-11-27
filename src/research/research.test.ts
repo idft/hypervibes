@@ -90,11 +90,12 @@ describe("Code Mode research and artifacts", () => {
   });
   ;
 
-  async function executeCall(name: string, args: Parameters<typeof fauxToolCall>[1], names: string[]) {
+  async function executeCall(name: string, args: Parameters<typeof fauxToolCall>[1], names: string[], modelNames = names) {
     const extensions = [...runtime.agents.research.extensions(agentId), createIndicatorExtension(agentId, runtime.agents.indicators, runtime.agents.execution, createResearchResponder(runtime.agents.research.artifacts, agentId, true))], registry = createRegistry();
     for (const extension of extensions) registry.install(extension);
     harness = await Harness.open(new MemoryStorage(), { models, registry }, context);
-    const root = await harness.root(context, { agent: { model: { provider: faux.getModel().provider, modelId: faux.getModel().id }, tools: extensions.flatMap((extension) => extension.tools ?? []).filter((tool) => names.includes(tool.name)) } });
+    const selectedTools = extensions.flatMap((extension) => extension.tools ?? []).filter((tool) => names.includes(tool.name));
+    const root = await harness.root(context, { agent: { model: { provider: faux.getModel().provider, modelId: faux.getModel().id }, extensions, tools: selectedTools, modelTools: selectedTools.filter((tool) => modelNames.includes(tool.name)) } });
     faux.setResponses([fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" }), fauxAssistantMessage("Research complete")]);
     const settled = await (await root.submit({ type: "input", content: "Research" }, context)).wait(context);
     expect(settled.status).toBe("done");
@@ -225,7 +226,25 @@ describe("Code Mode research and artifacts", () => {
     expect(JSON.stringify(result)).toContain("nextStart");
     expect(JSON.stringify(result)).not.toContain("fastPeriod");
   });
-  ;
+  it("discovers callable tools hidden from the model without exposing unselected tools", async () => {
+    const entries = await executeCall("codemode", { code: `
+      const names = ALL_TOOLS.map(tool => tool.name);
+      if (!names.includes('indicator_list') || names.includes('indicator_preview')) throw new Error('Wrong catalog');
+      const namespace = await describeNamespace('indicators');
+      if (namespace.tools.join(',') !== 'indicator_list') throw new Error('Wrong namespace');
+      const found = await searchTools('indicators', {namespace:'indicators',limit:10});
+      if (found.map(tool => tool.name).join(',') !== 'indicator_list') throw new Error('Wrong search');
+      text(await describeTool('indicator_list'));
+      text((await tools.indicator_list({})).total);
+      try { await tools.indicator_preview({}); throw new Error('UNEXPECTED'); }
+      catch (error) { if (String(error).includes('UNEXPECTED')) throw error; }
+      text('Restricted discovery passed');
+    ` }, ["codemode", "indicator_list"], ["codemode"]);
+    const result = entries.flatMap((entry) => entry.model ?? []).find((message) => message.role === "toolResult");
+    expect(result).toMatchObject({ isError: false });
+    expect(JSON.stringify(result)).toContain("Restricted discovery passed");
+    expect(toolActivity(entries)).toContainEqual(expect.objectContaining({ name: "↳ indicator_list", status: "ok" }));
+  });
   it("has no Node/network/filesystem capabilities and respects callable tool selection", async () => {
     const entries = await execute(`text([typeof process,typeof require,typeof fetch]); try { await tools.artifact_list({}); } catch(e) { text('blocked'); }`, ["codemode"]);
     const output = JSON.stringify(entries);

@@ -44,10 +44,10 @@
     "test:server": "vitest run --config vitest.server.config.ts"
   },
   "dependencies": {
-    "@earendil-works/chord": "1.5.0",
-    "@earendil-works/pi-ai": "1.5.0",
-    "@earendil-works/pi-codemode": "1.5.0",
-    "@earendil-works/pi-durable": "1.5.0",
+    "@earendil-works/chord": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-codemode": "1.7.0",
+    "@earendil-works/pi-durable": "1.7.0",
     "@fastify/static": "10.1.8",
     "@nktkas/hyperliquid": "0.33.3",
     "@tanstack/react-query": "5.105.1",

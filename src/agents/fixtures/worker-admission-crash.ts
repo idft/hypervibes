@@ -11,7 +11,7 @@ import { copyDocumentValue } from "../../db/document-value.js";
 import { runContextDocuments, runContextKey } from "../../db/execution-schema.js";
 import type { SubagentRow, SubagentRun } from "../../db/subagent-schema.js";
 import { putSubagentDefinition, putSubagentRun, readSubagentRuns, SubagentDefinitionDoc, SubagentRunDoc } from "../subagent-documents.js";
-import { RunReceipt } from "../subagent-extension.js";
+import { RunReceipt, type createSubagentExtension } from "../subagent-extension.js";
 import { admitWorkerTask, WorkerAdmissionDoc } from "../worker-admission.js";
 import { defaultWorkerTriggers } from "../worker-triggers.js";
 
@@ -31,11 +31,11 @@ const run: SubagentRun = {
 
 // Only admission is under test. This native task has the production runner's
 // input/checkpoint contract; the document-only Session cannot execute phases.
-type RunnerState = { phase: "start" } | { phase: "execute"; child: number; reports?: string[] } | { phase: "resume"; child: number; reports: string[] } | { phase: "report" };
+type RunnerState = ReturnType<ReturnType<typeof createSubagentExtension>["runner"]["definition"]["initial"]>;
 const unexpectedExecution = async (): Promise<never> => { throw new Error("Admission recovery must not execute worker effects"); };
 const runner = defineTask<{ runId: string; reportOnly?: boolean }, RunnerState, null>({
   name: "hv.subagent-runner", version: 1, initial: () => ({ phase: "start" }),
-  phases: { start: unexpectedExecution, execute: unexpectedExecution, resume: unexpectedExecution, report: unexpectedExecution },
+  phases: { start: unexpectedExecution, execute: unexpectedExecution, resume: unexpectedExecution, settle: unexpectedExecution, report: unexpectedExecution },
   abort: unexpectedExecution,
 });
 

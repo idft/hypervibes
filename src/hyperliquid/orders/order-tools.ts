@@ -1,6 +1,6 @@
 import { Type } from "typebox";
 import { defineTool } from "@earendil-works/pi-durable";
-import type { JsonValue } from "@earendil-works/chord";
+import type { JsonValue } from "@earendil-works/chord/json";
 import { OrderInputSchema, OrderSize, OrderPrice, Decimal, CancelAllSchema, CancelSchema, GetResultSchema, GetSchema, ListResultSchema, ListSchema, OperationSchema, RequestId, SubmitSchema, type CancelInput, type OrderInput, type SubmitInput } from "./order-contracts.js";
 import { assertStringAmounts } from "./order-prepare.js";
 import { assertEntryStyle, type PositionProtectionInput, type ProtectedEntryInput } from "./trade-planning.js";

@@ -9,7 +9,7 @@ import type { OrderService } from "../hyperliquid/orders/order-service.js";
 import { createHyperliquidExtension } from "../hyperliquid/durable-extension.js";
 import type { HyperliquidService } from "../hyperliquid/service.js";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import type { JsonRepresentation } from "@earendil-works/chord";
+import type { JsonRepresentation } from "@earendil-works/chord/json";
 import { getSupportedThinkingLevels, type Models } from "@earendil-works/pi-ai/models";
 import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { createRegistry, Harness, InboxDoc, LiveDoc, UsageDoc, type EntryId, type Submission, type TaskId, type UsageState, type UserInput, type InputEntry } from "@earendil-works/pi-durable";
